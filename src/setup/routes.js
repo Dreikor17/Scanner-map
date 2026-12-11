@@ -16,34 +16,11 @@ const pythonEnv = require('./pythonEnv');
 const geoHelpers = require('./geoHelpers');
 const maintenance = require('./maintenance');
 
-// Proxy a request to the bot process's localhost-only internal API (where the
-// Discord client lives). The bot and webserver are separate processes.
-async function botProxy(pathname, method = 'GET', body = null) {
-  const port = process.env.BOT_PORT || '3306';
-  const url = `http://127.0.0.1:${port}${pathname}`;
-  try {
-    const r = await fetch(url, {
-      method,
-      headers: { 'Content-Type': 'application/json' },
-      body: body ? JSON.stringify(body) : undefined,
-      timeout: 60000,
-    });
-    return await r.json();
-  } catch (e) {
-    return {
-      ok: false,
-      error: `Could not reach the bot process on port ${port}. Discord tools only work when the full app is running. `
-        + `If you're still in first-time setup, finish the wizard, then restart with "node start.js". `
-        + `Also make sure Discord isn't disabled (MAP_ONLY_MODE) and the bot started without errors.`,
-    };
-  }
-}
-
 const log = createLogger('setup');
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
 
 const NON_SECRET_KEYS = [
-  'SETUP_COMPLETE', 'MAP_ONLY_MODE', 'BOT_PORT', 'WEBSERVER_PORT', 'PUBLIC_DOMAIN', 'TIMEZONE',
+  'SETUP_COMPLETE', 'BOT_PORT', 'WEBSERVER_PORT', 'PUBLIC_DOMAIN', 'TIMEZONE',
   'ENABLE_AUTH', 'STORAGE_MODE', 'LOCAL_AUDIO_DIR', 'S3_ENDPOINT', 'S3_REGION', 'S3_BUCKET_NAME',
   'S3_FORCE_PATH_STYLE', 'S3_PUBLIC_BASE_URL', 'AUDIO_RETENTION_DAYS', 'GEOCODING_CITY',
   'GEOCODING_STATE', 'GEOCODING_COUNTRY', 'GEOCODING_TARGET_COUNTIES', 'TARGET_CITIES_LIST',
@@ -54,7 +31,7 @@ const NON_SECRET_KEYS = [
   'ENABLE_MAPPED_TALK_GROUPS', 'MAPPED_TALK_GROUPS', 'ENABLE_TWO_TONE_MODE', 'TWO_TONE_TALK_GROUPS',
   'TONE_DETECTION_TYPE', 'PYTHON_COMMAND', 'OPENAI_TRANSCRIPTION_MODEL', 'OPENAI_TRANSCRIPTION_PROMPT',
   'SUMMARY_LOOKBACK_HOURS', 'ASK_AI_LOOKBACK_HOURS',
-  // AI summary scoping (which talkgroups appear in the dispatch-summary channel)
+  // AI summary scoping (which talkgroups feed the map's AI summary)
   'ENABLE_SUMMARY_TALK_GROUPS', 'SUMMARY_TALK_GROUPS',
   // Transcription filtering (lets TrunkRecorder users skip transcribing certain TGs)
   'TRANSCRIBE_MODE', 'TRANSCRIBE_TALK_GROUPS',
@@ -63,7 +40,7 @@ const NON_SECRET_KEYS = [
 
 /** Keys that hold secrets - we report only whether they are set, never the value. */
 const SECRET_KEYS = [
-  'DISCORD_TOKEN', 'CLIENT_ID', 'WEBSERVER_PASSWORD', 'SESSION_SECRET', 'S3_ACCESS_KEY_ID',
+  'WEBSERVER_PASSWORD', 'SESSION_SECRET', 'S3_ACCESS_KEY_ID',
   'S3_SECRET_ACCESS_KEY', 'GOOGLE_MAPS_API_KEY', 'LOCATIONIQ_API_KEY', 'OPENAI_API_KEY',
   'ICAD_API_KEY',
 ];
@@ -166,23 +143,6 @@ async function testOllama({ url }) {
   }
 }
 
-async function testDiscord({ token }) {
-  if (!token) return { ok: false, error: 'No token provided' };
-  try {
-    const r = await fetch('https://discord.com/api/v10/users/@me', {
-      headers: { Authorization: `Bot ${token}` },
-      timeout: 10000,
-    });
-    if (r.ok) {
-      const j = await r.json();
-      return { ok: true, botName: `${j.username}#${j.discriminator}`, id: j.id };
-    }
-    return { ok: false, error: `Invalid token (HTTP ${r.status})` };
-  } catch (e) {
-    return { ok: false, error: e.message };
-  }
-}
-
 async function testStorage(body) {
   try {
     const env = {
@@ -265,7 +225,6 @@ function mountSetup(app, deps = {}) {
   app.post('/api/setup/test/geocoding', async (req, res) => res.json(await testGeocoding(req.body || {})));
   app.post('/api/setup/test/openai', async (req, res) => res.json(await testOpenAI(req.body || {})));
   app.post('/api/setup/test/ollama', async (req, res) => res.json(await testOllama(req.body || {})));
-  app.post('/api/setup/test/discord', async (req, res) => res.json(await testDiscord(req.body || {})));
   app.post('/api/setup/test/storage', async (req, res) => res.json(await testStorage(req.body || {})));
 
   // Accept one OR many CSV files (field name "file" or "files").
@@ -443,18 +402,6 @@ function mountSetup(app, deps = {}) {
   app.get('/api/setup/update/check', (req, res) => res.json(maintenance.updateCheck()));
   app.post('/api/setup/update/run', (req, res) => res.json(maintenance.updateRun()));
   app.get('/api/setup/update/status', (req, res) => res.json(maintenance.getUpdateStatus()));
-
-  // --- Discord tools (proxied to the bot process) ---
-  app.get('/api/setup/discord/channels', async (req, res) => res.json(await botProxy('/internal/discord/channels')));
-  app.post('/api/setup/discord/delete', async (req, res) =>
-    res.json(await botProxy('/internal/discord/delete', 'POST', {
-      channelIds: (req.body && req.body.channelIds) || [],
-      categoryIds: (req.body && req.body.categoryIds) || [],
-      deleteCategoryChildren: !(req.body && req.body.deleteCategoryChildren === false),
-      confirm: !!(req.body && req.body.confirm),
-    })));
-  app.post('/api/setup/discord/cleanup-empty', async (req, res) =>
-    res.json(await botProxy('/internal/discord/cleanup-empty', 'POST', { confirm: !!(req.body && req.body.confirm) })));
 
   // --- Manual call plotting (unplotted transcripts) ---
   app.get('/api/setup/unplotted', (req, res) => {

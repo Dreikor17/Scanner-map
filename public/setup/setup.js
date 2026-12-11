@@ -214,7 +214,7 @@
       render(c) {
         c.appendChild(el('h1', {}, 'Welcome to Scanner Map'));
         c.appendChild(el('p', { class: 'lead' },
-          "Let's get your real-time scanner map running. This wizard checks your system, then walks you through location, geocoding, transcription, AI, Discord, storage, and talkgroups. Everything can be changed later from the in-app Settings page."));
+          "Let's get your real-time scanner map running. This wizard checks your system, then walks you through location, geocoding, transcription, AI, storage, and talkgroups. Everything can be changed later from the in-app Settings page."));
         c.appendChild(el('h1', { style: 'font-size:18px' }, 'System check'));
         const list = el('ul', { class: 'health-list' }, '<li>Running checks…</li>');
         c.appendChild(list);
@@ -471,33 +471,7 @@
       },
     },
 
-    // 5 — Discord (dev portal instructions)
-    {
-      title: 'Discord',
-      render(c) {
-        c.appendChild(el('h1', {}, 'Discord Integration'));
-        c.appendChild(el('p', { class: 'lead' }, 'Optional. Posts transcriptions, alerts and summaries to Discord. You can run a pure web map without it.'));
-        c.appendChild(toggleField('MAP_ONLY_MODE', 'Run without Discord (web map only)', 'Enable this to skip the Discord bot entirely.'));
-        if (String(get('MAP_ONLY_MODE')).toLowerCase() === 'true') return;
-
-        c.appendChild(infoBox(
-          '<b>Create your bot at <a href="https://discord.com/developers/applications" target="_blank" rel="noopener">discord.com/developers/applications</a>:</b>' +
-          '<ol class="steps">' +
-          '<li>Click <b>New Application</b>, name it, then open the <b>Bot</b> tab.</li>' +
-          '<li>Click <b>Reset Token</b> → copy it into <b>Bot token</b> below.</li>' +
-          '<li>Under <b>Privileged Gateway Intents</b>, enable all three: <b>Presence</b>, <b>Server Members</b>, and <b>Message Content</b>.</li>' +
-          '<li>On the <b>Installation</b> / <b>OAuth2 → URL Generator</b> page, select scopes <b>bot</b> and <b>applications.commands</b>.</li>' +
-          '<li>Bot permissions: <b>Send Messages</b>, <b>Embed Links</b>, <b>Attach Files</b>, <b>Read Message History</b>, <b>Connect</b>, <b>Speak</b>, <b>Manage Channels</b> (for auto-creating the alerts/summary channels).</li>' +
-          '<li>Open the generated URL to invite the bot to your server.</li>' +
-          '<li>Copy your app\'s <b>Application ID</b> (General Information) into <b>Client ID</b> below.</li>' +
-          '</ol>'));
-        c.appendChild(textField('DISCORD_TOKEN', 'Bot token', '', { password: true }));
-        c.appendChild(textField('CLIENT_ID', 'Application (Client) ID', ''));
-        c.appendChild(testButton('Test Discord token', () => api('/api/setup/test/discord', { method: 'POST', body: JSON.stringify({ token: get('DISCORD_TOKEN') }) }), (r) => `Connected as ${r.botName}`));
-      },
-    },
-
-    // 6 — Audio Storage
+    // 5 — Audio Storage
     {
       title: 'Audio Storage',
       render(c) {
@@ -542,7 +516,7 @@
       },
     },
 
-    // 7 — Network & Auth (port 80 default)
+    // 6 — Network & Auth (port 80 default)
     {
       title: 'Network & Auth',
       render(c) {
@@ -561,7 +535,7 @@
       },
     },
 
-    // 8 — Talkgroups (search/sort/multi-csv/clear)
+    // 7 — Talkgroups (search/sort/multi-csv/clear)
     {
       title: 'Talkgroups',
       render(c) {
@@ -770,7 +744,7 @@
       },
     },
 
-    // 9 — Target Cities
+    // 8 — Target Cities
     {
       title: 'Target Cities',
       render(c) {
@@ -842,7 +816,7 @@
       },
     },
 
-    // 10 — Review & Finish (+ API key)
+    // 9 — Review & Finish (+ API key)
     {
       title: 'Review & Finish',
       render(c) {
@@ -854,7 +828,6 @@
           if (secret) grid.appendChild(el('div', { class: 'v' }, v ? '<span class="badge set">set</span>' : '<span class="badge">not set</span>'));
           else grid.appendChild(el('div', { class: 'v' }, (v || '—')));
         };
-        add('Mode', String(get('MAP_ONLY_MODE')).toLowerCase() === 'true' ? 'Web map only' : 'Discord + web map');
         add('Location', `${get('GEOCODING_CITY')}, ${get('GEOCODING_STATE')}`);
         add('Map center', get('MAP_CENTER_LAT') ? `${get('MAP_CENTER_LAT')}, ${get('MAP_CENTER_LON')}` : 'default');
         add('Geocoding', get('__geo_provider'));
@@ -864,7 +837,6 @@
         add('Web port', get('WEBSERVER_PORT', '80'));
         add('Upload port', get('BOT_PORT', '3306'));
         add('Auth', String(get('ENABLE_AUTH')).toLowerCase() === 'true' ? 'Enabled' : 'Disabled');
-        add('Discord token', get('DISCORD_TOKEN') || state['__secretSet_DISCORD_TOKEN'], true);
         add('Mapped talkgroups', (get('MAPPED_TALK_GROUPS') || '').split(',').filter(Boolean).length + ' selected');
         add('Target cities', (get('TARGET_CITIES_LIST') || '').split(',').filter(Boolean).length + ' (0 = all)');
         c.appendChild(grid);
@@ -960,189 +932,6 @@
     try { data = text ? JSON.parse(text) : null; } catch { data = { error: text }; }
     return { ok: res.ok, status: res.status, data };
   }
-
-  // ---- Discord Tools ------------------------------------------------------
-  const discordStep = {
-    title: 'Discord Tools',
-    render(c) {
-      c.appendChild(el('h1', {}, 'Discord Tools'));
-      c.appendChild(el('p', { class: 'lead' }, 'Filter, sort, and select the bot\'s channels and categories to delete.'));
-      c.appendChild(infoBox(
-        'Tick the boxes next to channels and/or categories, then <b>Delete selected</b>. Deleting a category also deletes the ' +
-        'channels inside it (toggle below). Deletions are <b>permanent</b> and run rate-limit aware.', 'warn'));
-
-      let allChannels = [];
-      let allCategories = [];
-      const selChannels = new Set();
-      const selCategories = new Set();
-
-      // Filters / sort row
-      const controls = el('div', { class: 'tg-controls' });
-      const search = el('input', { type: 'text', placeholder: '🔍 Filter by channel or category…' });
-      const catFilter = el('select');
-      const sortSel = el('select');
-      [['cat', 'Sort: Category, then name'], ['name', 'Sort: Channel name (A→Z)'], ['namerev', 'Sort: Channel name (Z→A)'], ['catrev', 'Sort: Category (Z→A)']]
-        .forEach(([v, l]) => { const o = el('option', { value: v }); o.textContent = l; sortSel.appendChild(o); });
-      const refresh = el('button', { class: 'btn btn-sm', type: 'button' }, '↻ Refresh');
-      controls.appendChild(search); controls.appendChild(catFilter); controls.appendChild(sortSel); controls.appendChild(refresh);
-      c.appendChild(controls);
-
-      // Option: also delete channels inside selected categories
-      const childToggle = el('input', { type: 'checkbox' });
-      childToggle.checked = true;
-      const childLbl = el('label', { style: 'display:flex;align-items:center;gap:8px;margin:10px 0' });
-      childLbl.appendChild(childToggle);
-      childLbl.appendChild(document.createTextNode(' Also delete channels inside selected categories'));
-      c.appendChild(childLbl);
-
-      // Bulk actions
-      const bulk = el('div', { class: 'tg-bulk' });
-      const selAll = el('button', { class: 'btn btn-sm', type: 'button' }, '☑ Select all (filtered)');
-      const selNone = el('button', { class: 'btn btn-sm', type: 'button' }, '☐ Clear selection');
-      const cleanupBtn = el('button', { class: 'btn btn-sm', type: 'button' }, '🧹 Remove empty channels');
-      const delBtn = el('button', { class: 'btn btn-sm btn-danger', type: 'button' }, '🗑 Delete selected');
-      bulk.appendChild(selAll); bulk.appendChild(selNone); bulk.appendChild(cleanupBtn); bulk.appendChild(delBtn);
-      c.appendChild(bulk);
-
-      const countLbl = el('div', { class: 'hint' }, '');
-      c.appendChild(countLbl);
-
-      c.appendChild(el('h2', { style: 'margin:14px 0 4px' }, 'Categories'));
-      const catWrap = el('div', { class: 'tg-table-wrap' }, 'Loading…');
-      c.appendChild(catWrap);
-      c.appendChild(el('h2', { style: 'margin:14px 0 4px' }, 'Channels'));
-      const wrap = el('div', { class: 'tg-table-wrap' }, 'Loading channels…');
-      c.appendChild(wrap);
-
-      const updateCount = () => {
-        countLbl.textContent = `${selChannels.size} channel(s) and ${selCategories.size} category(ies) selected`;
-        delBtn.disabled = !(selChannels.size || selCategories.size);
-      };
-
-      const filteredChannels = () => {
-        const q = search.value.trim().toLowerCase();
-        const cf = catFilter.value;
-        const rows = allChannels.filter((ch) => {
-          if (cf === '__none__' && ch.parentId) return false;
-          if (cf && cf !== '__all__' && cf !== '__none__' && ch.parentId !== cf) return false;
-          if (q && !(`${ch.name} ${ch.category || ''}`.toLowerCase().includes(q))) return false;
-          return true;
-        });
-        const s = sortSel.value;
-        rows.sort((a, b) => {
-          if (s === 'name') return a.name.localeCompare(b.name);
-          if (s === 'namerev') return b.name.localeCompare(a.name);
-          if (s === 'catrev') return (b.category || '').localeCompare(a.category || '') || a.name.localeCompare(b.name);
-          return (a.category || '').localeCompare(b.category || '') || a.name.localeCompare(b.name);
-        });
-        return rows;
-      };
-
-      const renderCats = () => {
-        catWrap.innerHTML = '';
-        if (!allCategories.length) { catWrap.textContent = 'No categories.'; return; }
-        const table = el('table');
-        table.innerHTML = '<thead><tr><th></th><th>Category</th><th>Channels</th></tr></thead>';
-        const tb = el('tbody');
-        allCategories.forEach((cat) => {
-          const tr = el('tr');
-          const cbtd = el('td');
-          const cb = el('input', { type: 'checkbox' });
-          cb.checked = selCategories.has(cat.id);
-          cb.addEventListener('change', () => { if (cb.checked) selCategories.add(cat.id); else selCategories.delete(cat.id); updateCount(); });
-          cbtd.appendChild(cb); tr.appendChild(cbtd);
-          const nameTd = el('td'); nameTd.textContent = cat.name; tr.appendChild(nameTd);
-          tr.appendChild(el('td', {}, String(cat.channelCount)));
-          tb.appendChild(tr);
-        });
-        table.appendChild(tb); catWrap.appendChild(table);
-      };
-
-      const renderChannels = () => {
-        const rows = filteredChannels();
-        wrap.innerHTML = '';
-        if (!rows.length) { wrap.textContent = 'No channels match your filters.'; return; }
-        const table = el('table');
-        table.innerHTML = '<thead><tr><th></th><th>Category</th><th>Channel</th></tr></thead>';
-        const tb = el('tbody');
-        rows.forEach((ch) => {
-          const tr = el('tr');
-          const cbtd = el('td');
-          const cb = el('input', { type: 'checkbox' });
-          cb.checked = selChannels.has(ch.id);
-          cb.addEventListener('change', () => { if (cb.checked) selChannels.add(ch.id); else selChannels.delete(ch.id); updateCount(); });
-          cbtd.appendChild(cb); tr.appendChild(cbtd);
-          const catTd = el('td'); catTd.textContent = ch.category || '—'; tr.appendChild(catTd);
-          const nameTd = el('td'); nameTd.textContent = '#' + ch.name; tr.appendChild(nameTd);
-          tb.appendChild(tr);
-        });
-        table.appendChild(tb); wrap.appendChild(table);
-      };
-
-      const renderAll = () => { renderCats(); renderChannels(); updateCount(); };
-
-      const load = async () => {
-        wrap.textContent = 'Loading channels…';
-        const r = await adminFetch('/api/setup/discord/channels');
-        if (!r.data || !r.data.ok) { wrap.textContent = (r.data && r.data.error) || 'Could not load channels.'; catWrap.textContent = ''; return; }
-        allChannels = r.data.channels || [];
-        allCategories = r.data.categories || [];
-        // Rebuild category filter dropdown
-        catFilter.innerHTML = '';
-        const optAll = el('option', { value: '__all__' }); optAll.textContent = 'All categories'; catFilter.appendChild(optAll);
-        const optNone = el('option', { value: '__none__' }); optNone.textContent = '(Uncategorized)'; catFilter.appendChild(optNone);
-        allCategories.forEach((cat) => { const o = el('option', { value: cat.id }); o.textContent = `${cat.name} (${cat.channelCount})`; catFilter.appendChild(o); });
-        // Drop selections that no longer exist
-        const chIds = new Set(allChannels.map((x) => x.id));
-        const catIds = new Set(allCategories.map((x) => x.id));
-        Array.from(selChannels).forEach((id) => { if (!chIds.has(id)) selChannels.delete(id); });
-        Array.from(selCategories).forEach((id) => { if (!catIds.has(id)) selCategories.delete(id); });
-        renderAll();
-      };
-
-      search.addEventListener('input', renderChannels);
-      catFilter.addEventListener('change', renderChannels);
-      sortSel.addEventListener('change', renderChannels);
-      refresh.addEventListener('click', load);
-
-      selAll.addEventListener('click', () => { filteredChannels().forEach((ch) => selChannels.add(ch.id)); renderChannels(); updateCount(); });
-      selNone.addEventListener('click', () => { selChannels.clear(); selCategories.clear(); renderAll(); });
-
-      delBtn.addEventListener('click', async () => {
-        if (!selChannels.size && !selCategories.size) { toast('Nothing selected', 'err'); return; }
-        const childInfo = (selCategories.size && childToggle.checked) ? ' plus the channels inside those categories' : '';
-        if (!confirm(`Permanently delete ${selChannels.size} channel(s) and ${selCategories.size} category(ies)${childInfo}?\n\nThis cannot be undone.`)) return;
-        delBtn.disabled = true; delBtn.textContent = 'Deleting…';
-        const rr = await adminFetch('/api/setup/discord/delete', { method: 'POST', body: JSON.stringify({
-          channelIds: Array.from(selChannels),
-          categoryIds: Array.from(selCategories),
-          deleteCategoryChildren: childToggle.checked,
-          confirm: true,
-        }) });
-        if (rr.data && rr.data.ok) {
-          toast(`Deleted ${rr.data.removedChannels} channel(s), ${rr.data.removedCategories} category(ies)`, 'ok');
-          if (rr.data.errors && rr.data.errors.length) { console.warn('Discord delete errors:', rr.data.errors); toast(`${rr.data.errors.length} item(s) could not be deleted (see console)`, 'err'); }
-        } else {
-          toast((rr.data && rr.data.error) || 'Delete failed', 'err');
-        }
-        selChannels.clear(); selCategories.clear();
-        delBtn.textContent = '🗑 Delete selected';
-        load();
-      });
-
-      cleanupBtn.addEventListener('click', async () => {
-        const dry = await adminFetch('/api/setup/discord/cleanup-empty', { method: 'POST', body: JSON.stringify({ confirm: false }) });
-        const cands = (dry.data && dry.data.candidates) || [];
-        if (!cands.length) { toast('No empty channels found', 'ok'); return; }
-        if (!confirm(`Delete ${cands.length} empty channel(s)?\n\n${cands.map((x) => '#' + x.name).join(', ')}`)) return;
-        const rr = await adminFetch('/api/setup/discord/cleanup-empty', { method: 'POST', body: JSON.stringify({ confirm: true }) });
-        toast(rr.data && rr.data.ok ? `Removed ${rr.data.removed} channel(s)` : 'Failed', rr.data && rr.data.ok ? 'ok' : 'err');
-        load();
-      });
-
-      load();
-    },
-  };
 
   // ---- Manual Plot --------------------------------------------------------
   const plotStep = {
@@ -1462,7 +1251,7 @@
   if (SETTINGS_MODE) {
     if (steps[steps.length - 1].title === 'Review & Finish') steps.pop();
     steps.push(
-      apiKeysStep, discordStep, plotStep, purgeStep,
+      apiKeysStep, plotStep, purgeStep,
       usersStep, sessionsStep, maintenanceStep, updatesStep, healthStep,
     );
   }
@@ -1656,7 +1445,7 @@
     const s = el('div', { class: 'success-screen' });
     s.appendChild(el('div', { class: 'big' }, '🚀'));
     s.appendChild(el('h1', {}, 'Starting Scanner Map…'));
-    const msg = el('p', { class: 'lead' }, 'Applying your settings and starting the app. This can take 10–30 seconds (longer on first run while models/Discord load).');
+    const msg = el('p', { class: 'lead' }, 'Applying your settings and starting the app. This can take 10–30 seconds (longer on first run while models load).');
     s.appendChild(msg);
     const link = el('p', { class: 'hint' }, '');
     link.appendChild(document.createTextNode('If this page does not redirect automatically, open '));

@@ -9,7 +9,7 @@
  *                                          also launches the web map server.
  *
  * This lets a fresh install be configured from the browser at /setup before
- * any API keys / Discord token / transcription config exist.
+ * any API keys / transcription config exist.
  */
 
 require('dotenv').config();

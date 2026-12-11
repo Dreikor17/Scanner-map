@@ -742,7 +742,7 @@ async function serveAudioFromDb(res, transcriptionId) {
 
 // Optional audio protection: when ENABLE_AUTH=true AND PROTECT_AUDIO=true,
 // require a valid session token (?token= or Authorization: Bearer) to fetch audio.
-// Default keeps audio public so Discord/share playback links keep working.
+// Default keeps audio public so share/playback links keep working.
 const protectAudio = authEnabled && String(process.env.PROTECT_AUDIO || '').toLowerCase() === 'true';
 async function audioAuthOk(req) {
   if (!protectAudio) return true;
