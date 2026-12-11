@@ -823,7 +823,7 @@
         fetchBtn.addEventListener('click', async () => {
           if (!counties.length) { fetchResult.className = 'result err'; fetchResult.textContent = '✗ Set target counties first'; return; }
           fetchResult.className = 'result pending';
-          fetchResult.textContent = 'Fetching from OpenStreetMap… (can take 20–40s)';
+          fetchResult.textContent = 'Fetching the Census Bureau’s list of places in your counties…';
           fetchBtn.disabled = true;
           try {
             const r = await api('/api/setup/cities-in-counties', { method: 'POST', body: JSON.stringify({ state: get('GEOCODING_STATE'), counties }) });
@@ -831,7 +831,8 @@
               r.cities.forEach((c2) => selected.add(c2));
               sync(); renderList();
               fetchResult.className = 'result ok';
-              fetchResult.textContent = `✓ Added ${r.cities.length} cities (all selected — uncheck any you don't want)`;
+              fetchResult.textContent = `✓ Added ${r.cities.length} cities, towns and villages (remove any you don't want)`
+                + (r.missing && r.missing.length ? `. Not found: ${r.missing.join(', ')}; check the spelling under Target counties.` : '');
             } else {
               fetchResult.className = 'result err';
               fetchResult.textContent = '✗ ' + (r.error || 'No cities found. Add them manually.');

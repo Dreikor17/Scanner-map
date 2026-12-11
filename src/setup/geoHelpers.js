@@ -20,8 +20,25 @@ const US_STATES = {
   ND: 'North Dakota', OH: 'Ohio', OK: 'Oklahoma', OR: 'Oregon', PA: 'Pennsylvania',
   RI: 'Rhode Island', SC: 'South Carolina', SD: 'South Dakota', TN: 'Tennessee', TX: 'Texas',
   UT: 'Utah', VT: 'Vermont', VA: 'Virginia', WA: 'Washington', WV: 'West Virginia',
-  WI: 'Wisconsin', WY: 'Wyoming', DC: 'District of Columbia',
+  WI: 'Wisconsin', WY: 'Wyoming', DC: 'District of Columbia', PR: 'Puerto Rico',
 };
+
+const STATE_FIPS = {
+  AL: '01', AK: '02', AZ: '04', AR: '05', CA: '06', CO: '08', CT: '09', DE: '10', DC: '11',
+  FL: '12', GA: '13', HI: '15', ID: '16', IL: '17', IN: '18', IA: '19', KS: '20', KY: '21',
+  LA: '22', ME: '23', MD: '24', MA: '25', MI: '26', MN: '27', MS: '28', MO: '29', MT: '30',
+  NE: '31', NV: '32', NH: '33', NJ: '34', NM: '35', NY: '36', NC: '37', ND: '38', OH: '39',
+  OK: '40', OR: '41', PA: '42', RI: '44', SC: '45', SD: '46', TN: '47', TX: '48', UT: '49',
+  VT: '50', VA: '51', WA: '53', WV: '54', WI: '55', WY: '56', PR: '72',
+};
+
+/** "WI" or "Wisconsin" -> "WI"; '' when it isn't a US state. */
+function stateAbbr(state) {
+  const s = String(state || '').trim();
+  if (STATE_FIPS[s.toUpperCase()]) return s.toUpperCase();
+  const hit = Object.entries(US_STATES).find(([, name]) => name.toLowerCase() === s.toLowerCase());
+  return hit ? hit[0] : '';
+}
 
 function fullStateName(state) {
   if (!state) return '';
@@ -131,18 +148,84 @@ function normFromGoogle(x) {
   return { label: x.formatted_address, lat, lon, city: parsed.city, county: parsed.county, state: parsed.state, country: parsed.country };
 }
 
+// --- Cities in counties -------------------------------------------------------
+// US: the Census Bureau's code lists (no key, one small file per state) name every
+// incorporated place, census-designated place and county subdivision (towns,
+// townships) with the county or counties it lies in. These are the same names the
+// Census geocoder reports for a call, so the list matches what gets plotted.
+// Elsewhere: OpenStreetMap's Overpass API, best-effort.
+const CENSUS_CODES = 'https://www2.census.gov/geo/docs/reference/codes2020';
+
+async function censusCodeList(kind, abbr) {
+  const url = `${CENSUS_CODES}/${kind}/st${STATE_FIPS[abbr]}_${abbr.toLowerCase()}_${kind}2020.txt`;
+  const res = await fetch(url, { timeout: 30000, headers: { 'User-Agent': 'Scanner-Map' } });
+  if (!res.ok) throw new Error(`Census ${kind} list: HTTP ${res.status}`);
+  const buf = await res.buffer();
+  let text;
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { text = buf.toString('latin1'); }
+  const [head, ...rows] = text.split(/\r?\n/).filter(Boolean);
+  const cols = head.split('|');
+  return rows.map((line) => {
+    const v = line.split('|');
+    return Object.fromEntries(cols.map((c, i) => [c, (v[i] || '').trim()]));
+  });
+}
+
 /**
- * Fetch all populated places (city/town/village) inside the given US counties
- * using the OpenStreetMap Overpass API. Best-effort; returns a de-duped,
- * sorted list of place names.
- * @param {{state: string, counties: string[]}} params
+ * Census name -> the plain name the geocoder uses: "Madison city" -> "Madison",
+ * "Aspen Hill CDP" -> "Aspen Hill", "District 1, Orleans" -> "Orleans".
+ * Numbered units ("District 13") are not place names and give ''.
  */
-async function citiesInCounties({ state, counties }) {
-  if (!counties || !counties.length) return { ok: false, error: 'No counties provided' };
-  const stateName = fullStateName(state);
+function censusBaseName(name) {
+  let n = String(name || '').trim();
+  const numbered = n.match(/^[^,]*\d[^,]*,\s*(.+)$/);
+  if (numbered) n = numbered[1];
+  const words = n.split(/\s+/);
+  // Drop the trailing legal description: lowercase words ("city", "village",
+  // "metropolitan government (balance)") and the statistical CDP/CCD/UT tags.
+  while (words.length > 1 && (/^[a-z(]/.test(words[words.length - 1]) || /^(CDP|CCD|UT)$/.test(words[words.length - 1]))) {
+    words.pop();
+  }
+  n = words.join(' ').replace(/,$/, '').trim();
+  return /\d/.test(n) ? '' : n;
+}
+
+const countyKey = (s) => String(s || '').toLowerCase()
+  .replace(/\b(county|parish|borough|census area|municipality)\b/g, '')
+  .replace(/[^a-z0-9]+/g, ' ')
+  .trim();
+
+async function censusCities(abbr, counties) {
+  const [places, cousubs] = await Promise.all([censusCodeList('place', abbr), censusCodeList('cousub', abbr)]);
+  const known = new Set(cousubs.map((r) => r.COUNTYNAME));
+  places.forEach((r) => r.COUNTIES.split('~~~').forEach((c) => known.add(c)));
+
   const all = new Set();
   const perCounty = {};
+  const missing = [];
+  for (const raw of counties) {
+    const want = raw.trim();
+    if (!want) continue;
+    const exact = Array.from(known).filter((k) => k.toLowerCase() === want.toLowerCase());
+    const matches = exact.length ? exact : Array.from(known).filter((k) => countyKey(k) === countyKey(want));
+    if (!matches.length) { missing.push(want); perCounty[want] = { error: 'not found' }; continue; }
+    const names = new Set();
+    places
+      .filter((r) => r.COUNTIES.split('~~~').some((c) => matches.includes(c)))
+      .forEach((r) => names.add(censusBaseName(r.PLACENAME)));
+    cousubs
+      .filter((r) => matches.includes(r.COUNTYNAME) && r.FUNCSTAT !== 'F')
+      .forEach((r) => names.add(censusBaseName(r.COUSUBNAME)));
+    names.delete('');
+    perCounty[want] = { count: names.size };
+    names.forEach((n) => all.add(n));
+  }
+  return { all, perCounty, missing };
+}
 
+async function overpassCities(stateName, counties) {
+  const all = new Set();
+  const perCounty = {};
   for (const rawCounty of counties) {
     const county = rawCounty.trim();
     if (!county) continue;
@@ -168,13 +251,39 @@ async function citiesInCounties({ state, counties }) {
       log.warn(`Overpass failed for ${county}: ${e.message}`);
     }
   }
-
-  return {
-    ok: true,
-    state: stateName,
-    cities: Array.from(all).sort((a, b) => a.localeCompare(b)),
-    perCounty,
-  };
+  return { all, perCounty, missing: [] };
 }
 
-module.exports = { reverseGeocode, forwardGeocode, citiesInCounties, fullStateName };
+/**
+ * Every city, town and village in the given counties: a de-duped, sorted list.
+ * @param {{state: string, counties: string[]}} params
+ */
+async function citiesInCounties({ state, counties }) {
+  if (!counties || !counties.length) return { ok: false, error: 'No counties provided' };
+  const stateName = fullStateName(state);
+  const abbr = stateAbbr(state);
+  let found;
+  let source = 'census';
+  if (abbr) {
+    try {
+      found = await censusCities(abbr, counties);
+    } catch (e) {
+      log.warn(`Census city lists unavailable (${e.message}); trying OpenStreetMap.`);
+    }
+  }
+  if (!found) {
+    source = 'openstreetmap';
+    found = await overpassCities(stateName, counties);
+  }
+
+  const cities = Array.from(found.all).sort((a, b) => a.localeCompare(b));
+  if (!cities.length) {
+    const error = found.missing.length
+      ? `No county named ${found.missing.map((m) => `"${m}"`).join(', ')} in ${stateName}. Check the spelling under Target counties.`
+      : 'No cities found. Add them manually.';
+    return { ok: false, error, state: stateName, perCounty: found.perCounty, source };
+  }
+  return { ok: true, state: stateName, cities, perCounty: found.perCounty, missing: found.missing, source };
+}
+
+module.exports = { reverseGeocode, forwardGeocode, citiesInCounties, fullStateName, censusBaseName };

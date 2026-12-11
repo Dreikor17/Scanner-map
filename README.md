@@ -95,7 +95,7 @@ The launcher installs what it needs and opens the setup wizard at **http://local
 
 1. **Welcome & API key**: creates the key your radio software uses to upload calls. Copy it.
 2. **Map**: your location and default zoom.
-3. **Geocoding**: **Free** (recommended) or a paid provider, plus the **counties and cities** you cover. Only calls in those places are plotted.
+3. **Geocoding**: **Free** (recommended) or a paid provider, plus the **counties and cities** you cover. Only calls in those places are plotted. **Auto-fetch cities** fills in every city, village, town and township in your counties from the Census Bureau's lists (US only).
 4. **Transcription**: local faster-whisper, a remote faster-whisper server, OpenAI, or ICAD. Optionally transcribe only some talkgroups.
 5. **AI**: Ollama or OpenAI, for finding addresses and writing summaries.
 6. **Audio storage**: local disk, S3 / R2 / B2 / MinIO, or the database.
@@ -189,7 +189,7 @@ Scanner-map/
 | Symptom | Fix |
 |---------|-----|
 | Calls arrive but nothing is plotted | Check the call's town is in your target counties/cities, and that the talkgroup is ticked (or nothing is ticked). The log says why each address was skipped. |
-| Intersections don't plot | The public OpenStreetMap road server may be busy; Scanner Map tries backup mirrors and retries a few minutes later. Your own Overpass server avoids this. |
+| Intersections don't plot | The public OpenStreetMap road servers (Overpass) may be busy, down, or may have blocked your address; Scanner Map tries backup mirrors and retries a few minutes later. Your own Overpass server avoids this. |
 | Local transcription is slow | Use a smaller `WHISPER_MODEL`, a GPU build, or a remote faster-whisper server. |
 | Port 80 won't bind (without Docker) | Use another `WEBSERVER_PORT`, or free the port. |
 | Redo first-time setup | `node scripts/reset-setup.js` (`--hard` also wipes the database). |
