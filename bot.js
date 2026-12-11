@@ -4467,7 +4467,9 @@ Include no other text besides this JSON.`;
 
     // Call the AI provider with a timeout
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30000); // 30 second timeout
+    // A local model on a CPU needs well over 30 s for this; AI_SUMMARY_TIMEOUT_MS sets the limit.
+    const summaryTimeoutMs = parseInt(process.env.AI_SUMMARY_TIMEOUT_MS, 10) || 120000;
+    const timeout = setTimeout(() => controller.abort(), summaryTimeoutMs);
     let resultText = '';
     
     try {
@@ -4590,7 +4592,7 @@ Include no other text besides this JSON.`;
       }
     } catch (error) {
       if (error.name === 'AbortError') {
-        throw new Error('Request to AI provider timed out after 30 seconds');
+        throw new Error(`Request to AI provider timed out after ${Math.round((parseInt(process.env.AI_SUMMARY_TIMEOUT_MS, 10) || 120000) / 1000)} seconds`);
       }
       throw error;
     }
