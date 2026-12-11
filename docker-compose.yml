@@ -1,11 +1,13 @@
 ###############################################################################
-# Scanner Map - Docker Compose
+# Scanner Map - one container
 #
-# Quick start:
-#   docker compose up -d
-#   open http://localhost:8080/setup
+#   docker compose up -d --build
+#   then open http://<this-host>:8080 and follow the setup wizard
 #
-# Audio, database, logs and models persist in named volumes / bind mounts.
+# Point SDRTrunk / TrunkRecorder / rdio-scanner uploads at port 3306.
+# Settings, database and API keys are kept in the "scanner_data" volume, so
+# rebuilding or updating the container keeps them. Update with:
+#   git pull && docker compose up -d --build
 ###############################################################################
 
 services:
@@ -13,51 +15,30 @@ services:
     build:
       context: .
       args:
-        # Use "cu121" (or "cu118") for an NVIDIA CUDA build instead of CPU.
+        # "cpu" (default) or a CUDA build such as "cu124" for an NVIDIA GPU.
         TORCH_VARIANT: cpu
     image: scanner-map:latest
     container_name: scanner-map
     restart: unless-stopped
     ports:
-      - "8080:8080"   # web interface / setup wizard
-      - "3306:3306"   # SDRTrunk / TrunkRecorder / rdio-scanner upload endpoint
-    env_file:
-      - .env
+      - "8080:8080"   # map, settings and setup wizard
+      - "3306:3306"   # call uploads from SDRTrunk / TrunkRecorder / rdio-scanner
     volumes:
-      - ./.env:/app/.env
-      - scanner_audio:/app/audio
-      - scanner_data:/app/data
-      - scanner_db:/app/dbdata
-      - scanner_logs:/app/logs
-      - scanner_models:/app/models
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/health"]
-      interval: 30s
-      timeout: 5s
-      retries: 5
-      start_period: 40s
-
-  # Optional: self-hosted S3-compatible storage for testing the s3/minio backend.
-  # Enable with:  docker compose --profile minio up -d
-  minio:
-    image: minio/minio:latest
-    container_name: scanner-minio
-    profiles: ["minio"]
-    command: server /data --console-address ":9001"
-    restart: unless-stopped
-    ports:
-      - "9000:9000"
-      - "9001:9001"
-    environment:
-      MINIO_ROOT_USER: scannermap
-      MINIO_ROOT_PASSWORD: scannermap-secret
-    volumes:
-      - scanner_minio:/data
+      - scanner_data:/app/data       # settings (.env), database, API keys
+      - scanner_audio:/app/audio     # call audio (local storage)
+      - scanner_models:/app/models   # downloaded Whisper models
+    # NVIDIA GPU transcription: build with TORCH_VARIANT: cu124, install the
+    # NVIDIA Container Toolkit on the host, uncomment below, and choose
+    # "cuda" as the transcription device in Settings.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
 
 volumes:
-  scanner_audio:
   scanner_data:
-  scanner_db:
-  scanner_logs:
+  scanner_audio:
   scanner_models:
-  scanner_minio:

@@ -99,10 +99,13 @@ function writeValues(updates) {
     output += appended.join('\n') + '\n';
   }
 
-  // Atomic write
-  const tmp = `${ENV_PATH}.tmp`;
+  // Atomic write. If .env is a symlink (the Docker image keeps it in the
+  // /app/data volume), write next to the real file so the link survives.
+  let target = ENV_PATH;
+  try { target = fs.realpathSync(ENV_PATH); } catch { /* no .env yet */ }
+  const tmp = `${target}.tmp`;
   fs.writeFileSync(tmp, output, { mode: 0o600 });
-  fs.renameSync(tmp, ENV_PATH);
+  fs.renameSync(tmp, target);
   return true;
 }
 

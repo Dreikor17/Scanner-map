@@ -24,9 +24,10 @@ function buildHelmet() {
           "'unsafe-inline'",
           'https://unpkg.com',
           'https://cdnjs.cloudflare.com',
-          'https://maps.googleapis.com',
-          'https://maps.gstatic.com',
         ],
+        // The map page uses a few inline onclick handlers (modal buttons);
+        // helmet's default "script-src-attr 'none'" silently disabled them.
+        scriptSrcAttr: ["'unsafe-inline'"],
         styleSrc: [
           "'self'",
           "'unsafe-inline'",
@@ -44,14 +45,9 @@ function buildHelmet() {
           'https://*.basemaps.cartocdn.com',
           'https://raw.githubusercontent.com',
           'https://cdnjs.cloudflare.com',
-          'https://maps.googleapis.com',
-          'https://maps.gstatic.com',
-          'https://*.googleapis.com',
         ],
         connectSrc: [
           "'self'",
-          'https://maps.googleapis.com',
-          'https://us1.locationiq.com',
           'https://*.tile.openstreetmap.org',
           'ws:',
           'wss:',
@@ -60,6 +56,11 @@ function buildHelmet() {
         workerSrc: ["'self'", 'blob:'],
         objectSrc: ["'none'"],
         frameAncestors: ["'self'"],
+        // Self-hosted over plain HTTP (http://<server>:8080) is the normal
+        // setup. Helmet's default upgrade-insecure-requests made browsers
+        // fetch the page's own CSS/JS over HTTPS, which broke the map and
+        // wizard on any address but localhost.
+        upgradeInsecureRequests: null,
       },
     },
     crossOriginEmbedderPolicy: false,

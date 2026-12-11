@@ -394,8 +394,8 @@
 
         if (mode === 'local') {
           c.appendChild(infoBox(
-            '<b>Local transcription</b> runs the faster-whisper model on this computer. It needs <b>Python 3.8–3.12</b> and <b>PyTorch</b>. ' +
-            'A modern <b>NVIDIA GPU</b> is many times faster than CPU. Use the buttons below and we will detect your GPU and install the correct PyTorch build for you.'));
+            '<b>Local transcription</b> runs the faster-whisper model on this computer. A modern <b>NVIDIA GPU</b> is many times faster than the CPU. ' +
+            (get('__docker') ? '' : 'It needs <b>Python 3.8–3.12</b>; the buttons below detect your GPU and install the right packages for you.')));
           renderLocalGpuSetup(c);
           c.appendChild(selectField('WHISPER_MODEL', 'Whisper model', [
             ['large-v3-turbo', 'large-v3-turbo (recommended balance)'],
@@ -449,7 +449,7 @@
       title: 'AI Features',
       render(c) {
         c.appendChild(el('h1', {}, 'AI Provider'));
-        c.appendChild(el('p', { class: 'lead' }, 'Powers address extraction from transcripts, dispatch summaries, and Ask-AI.'));
+        c.appendChild(el('p', { class: 'lead' }, 'Finds the address in each transcript and writes the rolling summary shown on the map.'));
         c.appendChild(cardChoice('AI_PROVIDER', [
           { value: 'openai', icon: '🤖', title: 'OpenAI', desc: 'gpt-4o-mini is cheap and accurate. Cloud-based.' },
           { value: 'ollama', icon: '🦙', title: 'Ollama (local/self-host)', desc: 'Free and private. Runs on your hardware or another machine.' },
@@ -471,7 +471,7 @@
         // --- AI summary scope -------------------------------------------
         c.appendChild(el('h1', { style: 'font-size:18px;margin-top:22px' }, 'AI summary scope'));
         c.appendChild(infoBox(
-          'The <b>#dispatch-summary</b> channel posts a rolling AI summary of recent activity. By default it covers every transcribed ' +
+          'The summary bar on the map shows a rolling AI summary of recent activity. By default it covers every transcribed ' +
           'talkgroup. Turn this on to focus the summary on just the talkgroups you care about (e.g. dispatch only).'));
         c.appendChild(toggleField('ENABLE_SUMMARY_TALK_GROUPS', 'Limit the AI summary to specific talkgroups', 'Off = summarize all transcribed talkgroups.'));
         if (String(get('ENABLE_SUMMARY_TALK_GROUPS')).toLowerCase() === 'true') {
@@ -531,12 +531,17 @@
       render(c) {
         c.appendChild(el('h1', {}, 'Network & Access'));
         c.appendChild(el('p', { class: 'lead' }, 'Ports and optional password protection.'));
+        if (get('__docker')) {
+          c.appendChild(infoBox('<b>Running in Docker.</b> Inside the container the map uses port <b>8080</b> and uploads use port <b>3306</b>. ' +
+            'To reach them on different ports of this machine, change the left-hand numbers under <code>ports:</code> in <code>docker-compose.yml</code>.'));
+        } else {
         const row = el('div', { class: 'row' });
         row.appendChild(textField('WEBSERVER_PORT', 'Web interface port', 'Default 80 (standard HTTP). Use 8080 if 80 is taken.', { number: true, default: '80' }));
         row.appendChild(textField('BOT_PORT', 'Scanner upload port', 'SDRTrunk / TrunkRecorder / rdio-scanner send calls here.', { number: true, default: '3306' }));
         c.appendChild(row);
         if (!get('WEBSERVER_PORT')) set('WEBSERVER_PORT', '80');
         c.appendChild(infoBox('On Linux, binding port <b>80</b> may require running with elevated privileges. On Windows, make sure no other web server (IIS, Skype) is using it.'));
+        }
         c.appendChild(toggleField('ENABLE_AUTH', 'Require login to view the map', 'Recommended if exposed to the internet.'));
         if (String(get('ENABLE_AUTH')).toLowerCase() === 'true') {
           c.appendChild(textField('WEBSERVER_PASSWORD', 'Admin password', 'Username is "admin".', { password: true }));
@@ -859,7 +864,7 @@
         add('Web port', get('WEBSERVER_PORT', '80'));
         add('Upload port', get('BOT_PORT', '3306'));
         add('Auth', String(get('ENABLE_AUTH')).toLowerCase() === 'true' ? 'Enabled' : 'Disabled');
-        add('Mapped talkgroups', (get('MAPPED_TALK_GROUPS') || '').split(',').filter(Boolean).length + ' selected');
+        { const n = (get('MAPPED_TALK_GROUPS') || '').split(',').filter(Boolean).length; add('Mapped talkgroups', n ? `${n} ticked` : 'all (none ticked yet)'); }
         add('Target cities', (get('TARGET_CITIES_LIST') || '').split(',').filter(Boolean).length + ' (0 = all)');
         c.appendChild(grid);
       },
@@ -1289,6 +1294,13 @@
       ['mps', 'Apple Silicon (Metal)'],
     ], null, () => {}));
 
+    if (get('__docker')) {
+      box.appendChild(infoBox('<b>Running in Docker:</b> faster-whisper is already installed in the image, nothing to set up here. ' +
+        'Models download on first use and are kept in the <code>scanner_models</code> volume. ' +
+        'For an NVIDIA GPU, build the image with a CUDA variant (see <code>docker-compose.yml</code>).'));
+      return;
+    }
+
     // GPU detect
     const gpuRow = el('div', { class: 'test-row' });
     const gpuBtn = el('button', { class: 'btn btn-sm', type: 'button' }, '🔍 Detect NVIDIA GPU');
@@ -1452,6 +1464,9 @@
   // Build the map URL the full app will serve on (its WEBSERVER_PORT), which is
   // usually different from the setup server's port.
   function computeMapUrl() {
+    // In Docker the port inside the container (8080) can differ from the one
+    // in the browser's address bar; the map stays on the wizard's address.
+    if (get('__docker')) return `${location.origin}/`;
     const port = String(get('WEBSERVER_PORT', '80')).trim() || '80';
     const proto = location.protocol; // 'http:' | 'https:'
     const host = location.hostname;
@@ -1561,6 +1576,7 @@
       Object.assign(state, status.config || {});
       Object.entries(status.secretsSet || {}).forEach(([k, v]) => { state['__secretSet_' + k] = v; });
       state['__launcher'] = !!status.launcher;
+      state['__docker'] = !!status.docker;
     } catch (_) { /* ignore */ }
     // Deep-link support: /settings#sessions jumps straight to that tab.
     if (SETTINGS_MODE && location.hash) {

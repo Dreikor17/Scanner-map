@@ -2,7 +2,6 @@
 # Enhanced with OpenAI-style prompting support for better scanner audio transcription
 import sys
 import io
-import torch
 import warnings
 import os
 import json
@@ -28,6 +27,27 @@ warnings.filterwarnings("ignore", message=".*with CUDA capability.*")
 
 # Load environment variables from .env
 load_dotenv()
+
+# PyTorch is optional: faster-whisper runs on CTranslate2 and does not need it.
+# It is only used, when installed, to detect Apple MPS or name a CUDA GPU.
+try:
+    import torch
+except ImportError:
+    torch = None
+
+
+def cuda_available():
+    try:
+        import ctranslate2
+        if ctranslate2.get_cuda_device_count() > 0:
+            return True
+    except Exception:
+        pass
+    return bool(torch is not None and torch.cuda.is_available())
+
+
+def mps_available():
+    return bool(torch is not None and hasattr(torch.backends, 'mps') and torch.backends.mps.is_available())
 
 # Get environment variables - strict loading, no defaults
 WHISPER_MODEL = os.getenv('WHISPER_MODEL')
@@ -59,12 +79,8 @@ def validate_startup_environment():
             return False
         
         # Check critical imports
-        try:
-            import torch
+        if torch is not None:
             print(f"✓ PyTorch {torch.__version__} available", file=sys.stderr)
-        except ImportError as e:
-            print(f"ERROR: PyTorch not available: {e}", file=sys.stderr)
-            return False
             
         try:
             from faster_whisper import WhisperModel
@@ -82,16 +98,16 @@ def validate_startup_environment():
             
         # Check device availability
         if TRANSCRIPTION_DEVICE == 'cuda':
-            if not torch.cuda.is_available():
+            if not cuda_available():
                 print("ERROR: CUDA requested but not available", file=sys.stderr)
                 print("Available devices:", file=sys.stderr)
                 print(f"  CPU: Available", file=sys.stderr)
-                print(f"  CUDA: {torch.cuda.is_available()}", file=sys.stderr)
-                if hasattr(torch.backends, 'mps'):
-                    print(f"  MPS: {torch.backends.mps.is_available()}", file=sys.stderr)
+                print(f"  CUDA: False", file=sys.stderr)
+                print(f"  MPS: {mps_available()}", file=sys.stderr)
                 return False
             else:
-                print(f"✓ CUDA available: {torch.cuda.get_device_name()}", file=sys.stderr)
+                gpu = torch.cuda.get_device_name() if torch is not None and torch.cuda.is_available() else 'GPU'
+                print(f"✓ CUDA available: {gpu}", file=sys.stderr)
         
         # Log prompt configuration if available
         if OPENAI_TRANSCRIPTION_PROMPT:
@@ -132,15 +148,15 @@ except ImportError:
 # Check device availability
 device = TRANSCRIPTION_DEVICE
 # Check for MPS availability on macOS ARM
-if device == "mps" and not torch.backends.mps.is_available():
+if device == "mps" and not mps_available():
     logger.warning("MPS requested but not available. Checking for CUDA...")
-    if torch.cuda.is_available():
+    if cuda_available():
         logger.warning("CUDA is available, falling back to CUDA.")
         device = "cuda"
     else:
         logger.warning("CUDA not available, falling back to CPU.")
         device = "cpu"
-elif device == "cuda" and not torch.cuda.is_available():
+elif device == "cuda" and not cuda_available():
     logger.warning("CUDA requested but not available. Falling back to CPU.")
     device = "cpu"
 

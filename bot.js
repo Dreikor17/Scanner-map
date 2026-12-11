@@ -44,8 +44,6 @@ const {
   ENABLE_AUTH = 'false',
   SESSION_DURATION_DAYS = '7',
   MAX_SESSIONS_PER_USER = '5',
-  GOOGLE_MAPS_API_KEY = null,
-  LOCATIONIQ_API_KEY = null,
   // --- NEW: Two-Tone Detection Env Vars ---
   ENABLE_TWO_TONE_MODE = 'false',
   TWO_TONE_TALK_GROUPS: twoToneTalkGroupsString,
@@ -1197,12 +1195,8 @@ async function initializeBot() {
     // Step 7: Start bot services (call ingestion API, transcription, summaries)
     await startBotServices();
 
-    // Step 8: Start webserver last (always start it - it serves the map UI and
-    // the setup wizard; geocoding is optional and only affects address search).
+    // Step 8: Start webserver last (it serves the map UI and the setup wizard).
     if (WEBSERVER_PORT) {
-      if (!GOOGLE_MAPS_API_KEY && !LOCATIONIQ_API_KEY) {
-        logger.warn('No geocoding API key set - address search disabled, but the map will still run.');
-      }
       await startWebserver();
     } else {
       logger.warn('Webserver not started: WEBSERVER_PORT not configured');
@@ -1968,7 +1962,7 @@ async function startTranscriptionProcess() {
     // Function to test if Python has required packages
     const testPythonPackages = (cmd) => {
       return new Promise((resolve) => {
-        const testProcess = spawn(cmd, ['-c', 'import torch, pydub, faster_whisper; print("OK")'], { stdio: 'pipe' });
+        const testProcess = spawn(cmd, ['-c', 'import pydub, faster_whisper; print("OK")'], { stdio: 'pipe' });
         let output = '';
         
         testProcess.stdout.on('data', (data) => {
@@ -4039,9 +4033,10 @@ async function handleNewTranscription(
     }
   }
 
+  // Only a warning: the AI address step alone may take up to AI_EXTRACT_TIMEOUT_MS.
   const timeout = setTimeout(() => {
-    logger.error(`Timeout occurred in handleNewTranscription for ID ${id}`);
-  }, 40000); // Increased timeout from 15 to 40 seconds
+    logger.warn(`handleNewTranscription for ID ${id} is still running after 150 s`);
+  }, 150000);
 
   try {
     // Handle address extraction based on mode

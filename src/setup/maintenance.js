@@ -98,7 +98,10 @@ function isGitRepo() {
 /** Check whether a newer version is available on the git remote. */
 function updateCheck() {
   if (!isGitRepo()) {
-    return { ok: true, gitRepo: false, message: 'Not a git checkout — use the installer/download to update.' };
+    const message = process.env.SCANNER_MAP_DOCKER
+      ? 'Running in Docker: update from the folder with docker-compose.yml using "git pull" then "docker compose up -d --build". Your settings and calls are kept.'
+      : 'Not a git checkout — use the installer/download to update.';
+    return { ok: true, gitRepo: false, message };
   }
   try {
     spawnSync('git', ['fetch', '--quiet'], { cwd: REPO_ROOT, timeout: 20000 });

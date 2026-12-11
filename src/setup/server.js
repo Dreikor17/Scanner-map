@@ -71,7 +71,8 @@ function startSetupServer() {
 
   // Static assets (favicon, wizard files)
   app.use('/setup', express.static(path.join(process.cwd(), 'public', 'setup')));
-  app.use(express.static(path.join(process.cwd(), 'public')));
+  // index: false so "/" reaches the redirect below instead of the (unconfigured) map.
+  app.use(express.static(path.join(process.cwd(), 'public'), { index: false }));
 
   app.get('/api/health', (req, res) =>
     res.json({ status: 'setup', setupComplete: false, time: new Date().toISOString() })

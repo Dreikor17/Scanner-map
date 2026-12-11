@@ -1,160 +1,134 @@
 <div align="center">
 
-# 📡 Scanner Map 2.0
+# 📡 Scanner Map
 
-### Real-time emergency-scanner mapping, transcription & dispatch intelligence
+### Live map of emergency-scanner calls: transcribed, geocoded, and plotted
 
-Ingest radio calls from **SDRTrunk**, **TrunkRecorder**, or any **rdio-scanner-compatible** source — then transcribe them with AI, extract & geocode the address, and watch them appear **live on an interactive map** with optional **Discord** integration.
+Send radio calls from **SDRTrunk**, **TrunkRecorder**, or any **rdio-scanner-compatible** source. Scanner Map transcribes each call, picks out the address, looks it up, and puts the call **live on a map** you can play back.
 
 ![Node](https://img.shields.io/badge/Node-%E2%89%A518-339933?logo=node.js&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.9–3.12-3776AB?logo=python&logoColor=white)
-![Platforms](https://img.shields.io/badge/Windows%20%7C%20Linux%20%7C%20Docker-informational)
+![Docker](https://img.shields.io/badge/Docker-one%20container-2496ED?logo=docker&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
 </div>
 
 ---
 
-## ✨ What's new in 2.0
+This is a revival of [poisonednumber/Scanner-map](https://github.com/poisonednumber/Scanner-map), which is no longer maintained. What changed:
 
-Version 2.0 is a ground-up modernization of the original [Scanner-map](https://github.com/poisonednumber/Scanner-map). The biggest change: **you no longer hand-edit `.env`**. Everything is driven by a guided web setup wizard and a live settings page.
-
-| Area | 2.0 highlight |
-|------|---------------|
-| 🧙 **Install** | One file to launch (`start.bat` / `start.sh`), a **web Setup Wizard** for first-time config, and **auto-restart** straight into the app when setup finishes. |
-| ⚙️ **Settings** | A retro-themed **live Settings page** on the map — change config, manage users/sessions, view DB stats & logs, back up the database, and run updates without touching files. |
-| 🛰️ **Multi-system talkgroups** | Talkgroups are now scoped per **radio system** `(system, id)`, so overlapping IDs across multiple systems/counties no longer collide. |
-| 🤖 **Smarter geocoding** | Target-county/city enforcement, DB-driven talkgroup metadata, and enriched LLM prompts for more accurate address extraction. |
-| 🎤 **Transcription filtering** | Whitelist/blacklist which talkgroups get transcribed — perfect for TrunkRecorder, which sends *everything*. |
-| 💬 **Discord tools** | De-duplicated channel creation (no more duplicate channels), plus a filterable, checkbox-based tool to bulk-delete channels & categories. |
-| 📍 **Manual plotting** | Pin any transcribed call that didn't auto-geocode, by address or `lat, lon`. |
-| ☁️ **Storage** | Local disk, **S3 / Cloudflare R2 / Backblaze B2 / MinIO**, or in-DB blobs. |
-| 🔄 **Updates** | Built-in update checker + one-click self-update (`git pull` + deps + migrations). |
+| | |
+|---|---|
+| 🐳 **One container** | `docker compose up -d --build` and a web setup wizard. Settings, database and API keys live in one volume, so updates keep them. |
+| 🆓 **Free address lookups** | No API key and no bill: house-number addresses go to the **US Census Geocoder**, intersections and places to **OpenStreetMap**. Google and LocationIQ are still there if you want them, with a daily cap so they can't run up a bill. |
+| 🛰️ **Talkgroups set themselves up** | Your radio software sends each talkgroup's name with every call, so talkgroups appear on their own. Tick the ones to map; changes apply without a restart. A RadioReference CSV import is optional. |
+| ✂️ **No Discord** | The Discord bot is gone. Summaries and everything else live on the map. |
 
 ---
 
 ## 🧠 How it works
 
 ```
-┌──────────────┐   call+audio    ┌───────────────┐   transcribe    ┌──────────────┐
-│  SDRTrunk /  │ ──────────────► │   Bot server  │ ──────────────► │  Whisper /   │
-│ TrunkRecorder│  (HTTP upload)  │   (bot.js)    │                 │  OpenAI/ICAD │
-│ rdio-scanner │                 └──────┬────────┘                 └──────┬───────┘
-└──────────────┘                        │ transcript                      │ text
-                                        ▼                                 ▼
-                                 ┌───────────────┐  geocode (LLM +  ┌──────────────┐
-                                 │  geocoding.js │  Google/Location │   SQLite DB  │
-                                 │ address→coords│ ◄──────────────► │ (botdata.db) │
-                                 └──────┬────────┘                  └──────┬───────┘
-                                        │ coords                          │
-                                        ▼                                 ▼
-                          ┌───────────────────────┐  live (Socket.IO) ┌──────────┐
-                          │  Web server (webserver)│ ────────────────► │  Browser │
-                          │  map • API • settings  │                   │   map    │
-                          └───────────┬────────────┘                   └──────────┘
-                                      │ post transcripts / summaries
-                                      ▼
-                                 ┌──────────┐
-                                 │ Discord  │
-                                 └──────────┘
+┌──────────────┐   call + audio   ┌───────────────┐   transcribe   ┌───────────────┐
+│  SDRTrunk /  │ ───────────────► │  Bot server   │ ─────────────► │ faster-whisper│
+│ TrunkRecorder│  (HTTP upload)   │   (bot.js)    │                │ / OpenAI / …  │
+│ rdio-scanner │                  └──────┬────────┘                └───────────────┘
+└──────────────┘                         │ transcript
+                                         ▼
+                                  ┌───────────────┐  address  ┌──────────────────────┐
+                                  │ geocoding.js  │ ────────► │ US Census + OpenStreet│
+                                  │ (AI finds the │ ◄──────── │ Map (free), or Google │
+                                  │   address)    │  coords   │ / LocationIQ          │
+                                  └──────┬────────┘           └──────────────────────┘
+                                         ▼
+                                  ┌───────────────┐  live (Socket.IO)  ┌──────────┐
+                                  │  Web server   │ ─────────────────► │  Browser │
+                                  │ map • API •   │                    │   map    │
+                                  │  settings     │                    └──────────┘
+                                  └───────────────┘
 ```
 
-Two Node processes run together from a single launcher: the **bot** (call ingestion, transcription, Discord, geocoding) and the **web server** (map UI, REST API, setup wizard, settings). They share one SQLite database.
+Two Node processes run from one launcher and share one SQLite database: the **bot** (call uploads, transcription, address lookup, summaries) and the **web server** (map, API, setup wizard, settings).
+
+An AI model finds the address in each transcript: **Ollama** (free, runs on your own machine or another one on your network) or **OpenAI**.
 
 ---
 
-## 🚀 Quick start
+## 🐳 Install with Docker (recommended)
 
-### Prerequisites
-
-- **Node.js ≥ 18** — <https://nodejs.org>
-- **FFmpeg** on your `PATH` (audio handling)
-- **Python 3.9–3.12** *(only for local transcription / tone detection)*
-- A radio source: **SDRTrunk**, **TrunkRecorder**, or **rdio-scanner**
-- At least one geocoding key: **Google Maps** or **LocationIQ** (a keyless OpenStreetMap fallback exists, but a key is strongly recommended)
-- *(Optional)* an **NVIDIA GPU** for fast local transcription
-- *(Optional)* a **Discord bot** application
-
-### 1. Get the code
+You need Docker with Compose, and an Ollama server or an OpenAI key for the AI step.
 
 ```bash
-git clone -b 2.0 https://github.com/poisonednumber/Scanner-map.git
+git clone https://github.com/Dreikor17/Scanner-map.git
+cd Scanner-map
+docker compose up -d --build
+```
+
+Open **http://&lt;this-machine&gt;:8080** and follow the setup wizard. Then point your radio software at port **3306** (see [Connecting your radio source](#-connecting-your-radio-source)).
+
+- **Your data** is in Docker volumes: `scanner_data` (settings, database, API keys), `scanner_audio` (call audio), `scanner_models` (downloaded Whisper models).
+- **Update:** `git pull && docker compose up -d --build`. Settings and calls are kept.
+- **Other ports:** change the left-hand numbers under `ports:` in `docker-compose.yml`.
+- **NVIDIA GPU:** set `TORCH_VARIANT: cu124` in `docker-compose.yml`, uncomment the `deploy:` block, install the NVIDIA Container Toolkit, and pick **cuda** as the transcription device. The default image transcribes on the CPU, which works but is slow with large models; a remote faster-whisper server or OpenAI are the other options.
+
+---
+
+## 💻 Install without Docker
+
+Prerequisites: **Node.js ≥ 18**, **FFmpeg** on your `PATH`, and **Python 3.9–3.12** if you transcribe locally.
+
+```bash
+git clone https://github.com/Dreikor17/Scanner-map.git
 cd Scanner-map
 ```
 
-### 2. Launch
-
-| OS | Command |
-|----|---------|
-| **Windows** | double-click **`start.bat`** (or run it in a terminal) |
+| OS | Start |
+|----|-------|
+| **Windows** | double-click **`start.bat`** |
 | **Linux / macOS** | `bash start.sh` |
 
-The launcher installs Node dependencies if needed, then starts the **Setup Wizard**.
-
-### 3. Complete the Setup Wizard
-
-Open **<http://localhost:8080/setup>** and follow the steps (details below). When you click **🚀 Start Scanner Map** at the end, the app **automatically restarts into full mode** — no manual commands.
-
-Your map is then live at **<http://localhost>** (or whatever web port you chose).
-
-> 💡 Already configured by hand? Set `SETUP_COMPLETE=true` in `.env` to skip the wizard.
+The launcher installs what it needs and opens the setup wizard at **http://localhost:8080/setup**. When you finish, it restarts into the map (default port **80**).
 
 ---
 
-## 🐳 Docker
+## 🧙 The setup wizard
 
-```bash
-cp .env.example .env      # optional: pre-seed values
-docker compose up -d
-```
+1. **Welcome & API key**: creates the key your radio software uses to upload calls. Copy it.
+2. **Map**: your location and default zoom.
+3. **Geocoding**: **Free** (recommended) or a paid provider, plus the **counties and cities** you cover. Only calls in those places are plotted.
+4. **Transcription**: local faster-whisper, a remote faster-whisper server, OpenAI, or ICAD. Optionally transcribe only some talkgroups.
+5. **AI**: Ollama or OpenAI, for finding addresses and writing summaries.
+6. **Audio storage**: local disk, S3 / R2 / B2 / MinIO, or the database.
+7. **Network & access**: ports (outside Docker) and an optional login.
+8. **Talkgroups**: they fill in as calls arrive. Tick the ones to map; **"Check dispatch only"** picks the dispatch channels, which is where addresses are announced. With nothing ticked, every talkgroup is mapped.
 
-Then browse to `http://<host>:8080/setup` for first-time setup, or mount an existing `.env` to skip it. Audio, database, models, and logs are persisted via volumes defined in `docker-compose.yml`.
-
----
-
-## 🧙 The Setup Wizard, step by step
-
-The wizard writes a fully-commented `.env` for you and validates each section with live health checks.
-
-1. **Welcome & API key** — generates the API key your radio sources will use to upload calls. **Copy it** — you'll need it in SDRTrunk/TrunkRecorder.
-2. **Map & location** — auto-detects your location (with a manual address-search fallback if location is off or returns `0,0`) and sets the map's default center/zoom.
-3. **Geocoding** — choose Google Maps or LocationIQ, set your **target counties** and **cities** (auto-populate every city in a county with one click). *Only listed cities/counties get plotted* — this keeps the map focused and the AI efficient.
-4. **Transcription** — pick a provider:
-   - **Local (faster-whisper)** — GPU auto-detection and **one-click install** of the right PyTorch + dependencies into a project virtual environment.
-   - **Remote faster-whisper**, **OpenAI Whisper**, or **ICAD** — with connection tests.
-   - Optional **whitelist/blacklist** of talkgroups to transcribe.
-5. **AI features** — OpenAI or **Ollama** (which can run on another machine; the wizard lists its installed models). Configure address extraction and summaries, and optionally scope summaries to specific talkgroups.
-6. **Discord** *(optional)* — step-by-step bot creation, with the exact **intents/permissions** to enable in the Developer Portal.
-7. **Network & auth** — web port (default **80**), upload port (default **3306**), and optional login protection.
-8. **Talkgroups** — import one or more RadioReference CSVs **per system**, search/sort, and tick which talkgroups should be mapped. A **“Check dispatch only”** helper selects just the dispatch channels (where addresses are actually announced).
+Everything can be changed later under **Settings** on the map (`/settings`), which also has API keys, users and sessions, manual plotting of calls that didn't geocode, call purge, database backup, logs, and updates.
 
 ---
 
-## ⚙️ The live Settings page
+## 📍 Address lookups
 
-After setup, open **Settings** from the map's menu (or go to `/settings`). It's themed like the map — retro black & green — and merges every admin tool into one place:
+| Provider | Key | Cost | Notes |
+|----------|-----|------|-------|
+| **Free** (default) | none | free | Census for `123 Main St`, OpenStreetMap road data for `Main St & Oak Ave`, OpenStreetMap search for places. US addresses only for the Census part. |
+| **LocationIQ** | yes | paid after the free tier | Stops for the day after `GEOCODING_PAID_DAILY_LIMIT` lookups (default 500). |
+| **Google** | yes | paid | Same daily cap. The key never reaches the browser. |
 
-- **API keys & health** — view/rotate keys, run live checks on geocoding, AI, transcription, and Discord.
-- **Transcription / AI** — change providers and the talkgroup whitelist/blacklist on the fly.
-- **Talkgroups** — re-import, filter by system, and toggle mapping.
-- **Discord tools** — filter & sort channels, then **bulk-delete** selected channels and/or categories (rate-limit aware), or sweep empty channels.
-- **Manual plot** — find transcribed calls with no location and pin them by address or `lat, lon`.
-- **Users & sessions** — create admins, revoke sessions.
-- **Call purge** — bulk-remove calls by talkgroup/time with undo.
-- **Maintenance** — database stats, **one-click DB backup**, and a log viewer.
-- **Updates** — check for new releases and self-update.
+The public OpenStreetMap servers allow about one lookup per second, which is plenty for one county. For more, run your own [Nominatim](https://nominatim.org/) and [Overpass](https://overpass-api.de/) servers and set `NOMINATIM_URL` / `OVERPASS_URL`.
+
+The map's address search runs when you press **Enter**, not on every keystroke.
 
 ---
 
 ## 📡 Connecting your radio source
 
-Use the **API key** generated during setup and your **upload port** (default `3306`).
+Use the **API key** from setup and the **upload port** (default `3306`).
 
 ### SDRTrunk
-`Playlist → Streaming → +rdio-scanner` → set the server to `http://<server>:3306`, enter your **System ID** and **API key**, and enable per-alias streaming.
+`Playlist → Streaming → +rdio-scanner`: server `http://<server>:3306`, your **API key**, and turn on streaming for the aliases you want. The **system name** you set in SDRTrunk is what Scanner Map files each talkgroup under.
 
 ### TrunkRecorder
-Add an upload server to `config.json` (TrunkRecorder sends *all* audio — use the transcription whitelist to filter):
+TrunkRecorder sends every call; use the transcription whitelist to limit what gets transcribed.
 
 ```json
 "uploadServer": "http://<server>:3306",
@@ -162,67 +136,50 @@ Add an upload server to `config.json` (TrunkRecorder sends *all* audio — use t
 "shortName": "<your-system-name>"
 ```
 
-> The `shortName` becomes the **system** name — match it when importing that system's talkgroup CSV so overlapping IDs map correctly.
-
 ### rdio-scanner (downstream)
-Add Scanner Map as a downstream server with the URL `http://<server>:3306` and your API key.
+Add Scanner Map as a downstream server: URL `http://<server>:3306` and your API key.
 
 ---
 
-## 🔧 Configuration reference
+## 🔧 Settings reference
 
-Everything lives in `.env` (generated by the wizard). Highlights:
+Settings live in `.env` (written by the wizard; in Docker it's in the `scanner_data` volume). The main ones:
 
 | Key | Purpose |
 |-----|---------|
-| `WEBSERVER_PORT` / `BOT_PORT` | Web UI port (default 80) / call-upload port (default 3306) |
-| `PUBLIC_DOMAIN` | Public URL for share/playback links. Leave blank for local (`http://localhost:<port>`) |
-| `TRANSCRIPTION_MODE` | `local` \| `remote` \| `openai` \| `icad` |
-| `PYTHON_COMMAND` | Python interpreter for local transcription (auto-set to the project `.venv`) |
-| `TRANSCRIBE_MODE` / `TRANSCRIBE_TALK_GROUPS` | `all` \| `whitelist` \| `blacklist` + the talkgroup list |
-| `AI_PROVIDER` | `ollama` \| `openai` for address extraction & summaries |
-| `STORAGE_MODE` | `local` \| `s3` \| `r2` \| `b2` \| `minio` \| `db` |
+| `GEOCODING_PROVIDER` | `free` \| `locationiq` \| `google` |
+| `GEOCODING_PAID_DAILY_LIMIT` | Daily cap on paid lookups (default 500) |
+| `NOMINATIM_URL` / `OVERPASS_URL` | Your own OpenStreetMap servers (optional) |
 | `GEOCODING_TARGET_COUNTIES` / `TARGET_CITIES_LIST` | Where calls are allowed to plot |
-| `ENABLE_AUTH` | Require login to view the map |
-
-Map look-and-feel (icons, default layers) lives in `public/config.js`.
-
----
-
-## 🔄 Updating
-
-From the **Settings → Updates** tab, or manually:
-
-```bash
-# Windows
-scripts\update.ps1
-# Linux / macOS
-bash scripts/update.sh
-```
-
-This pulls the latest code, installs dependencies, and runs database migrations.
+| `MAPPED_TALK_GROUPS` | Talkgroups to map (`id` or `system:id`); empty = all |
+| `TRANSCRIPTION_MODE` | `local` \| `remote` \| `openai` \| `icad` |
+| `TRANSCRIBE_MODE` / `TRANSCRIBE_TALK_GROUPS` | `all` \| `whitelist` \| `blacklist` + the talkgroup list |
+| `AI_PROVIDER` | `ollama` \| `openai` |
+| `STORAGE_MODE` | `local` \| `s3` \| `r2` \| `b2` \| `minio` \| `db` |
+| `WEBSERVER_PORT` / `BOT_PORT` | Web and upload ports (outside Docker) |
+| `PUBLIC_DOMAIN` | Public URL for shared audio links; blank for local use |
+| `ENABLE_AUTH` | Require a login to view the map |
 
 ---
 
-## 🗂️ Project structure
+## 🗂️ Project layout
 
 ```
 Scanner-map/
-├─ start.js / start.bat / start.sh   # launcher + auto-restart
-├─ bot.js                            # call ingestion, transcription, Discord, geocoding
-├─ webserver.js                      # map UI, REST API, settings, setup mount
-├─ geocoding.js                      # address extraction + geocoding
+├─ Dockerfile / docker-compose.yml   # the one-container install
+├─ start.js / start.bat / start.sh   # launcher for installs without Docker
+├─ bot.js                            # call uploads, transcription, summaries
+├─ webserver.js                      # map, REST API, settings
+├─ geocoding.js                      # address extraction + lookup
 ├─ transcribe.py / tone_detect.py    # local Whisper + two-tone detection
-├─ import_csv.js                     # talkgroup CSV importer (system-aware)
 ├─ src/
-│  ├─ setup/      # setup wizard server, routes, env writer, python env, maintenance
+│  ├─ geo/        # free (Census + OpenStreetMap) and paid lookup providers
+│  ├─ setup/      # setup wizard server, routes, settings writer, maintenance
 │  ├─ db/         # migrations
-│  ├─ storage/    # local / S3-compatible / db backends
-│  ├─ security/   # auth, sessions, API keys
-│  └─ utils/      # helpers (public URL, etc.)
-├─ public/        # map UI, setup wizard, settings page
-├─ scripts/       # migrate, reset-setup, update, syntax-check
-└─ installers/    # install.ps1 / install.sh
+│  ├─ storage/    # local / S3-compatible / database audio storage
+│  └─ security/   # logins, sessions, API keys
+├─ public/        # map, setup wizard, settings page
+└─ scripts/       # migrate, reset-setup, update, syntax-check
 ```
 
 ---
@@ -231,19 +188,19 @@ Scanner-map/
 
 | Symptom | Fix |
 |---------|-----|
-| `ModuleNotFoundError: No module named 'torch'` | Local transcription needs its Python deps. Re-run the Transcription step's installer, or point `PYTHON_COMMAND` at a Python 3.9–3.12 with `faster-whisper` installed. |
-| `CUDA capability sm_120 is not compatible` warning | Harmless — torch is only used to *detect* the GPU; inference runs on CTranslate2. |
-| Audio links use the wrong port | Set `PUBLIC_DOMAIN`, or leave it blank to derive `http://localhost:<WEBSERVER_PORT>`. |
-| Port 80 won't bind | Use a different `WEBSERVER_PORT`, or run elevated (Linux) / free the port (Windows IIS/Skype). |
-| Need to redo first-time setup | `node scripts/reset-setup.js` (add `--hard` to also wipe the database). |
-| Logs | `combined.log` and `error.log`, or the Settings → Maintenance log viewer. |
+| Calls arrive but nothing is plotted | Check the call's town is in your target counties/cities, and that the talkgroup is ticked (or nothing is ticked). The log says why each address was skipped. |
+| Intersections don't plot | The public OpenStreetMap road server may be busy; Scanner Map tries backup mirrors and retries a few minutes later. Your own Overpass server avoids this. |
+| Local transcription is slow | Use a smaller `WHISPER_MODEL`, a GPU build, or a remote faster-whisper server. |
+| Port 80 won't bind (without Docker) | Use another `WEBSERVER_PORT`, or free the port. |
+| Redo first-time setup | `node scripts/reset-setup.js` (`--hard` also wipes the database). |
+| Logs | Settings → Maintenance, or `docker compose logs -f`. |
 
 ---
 
-## 🤝 Contributing & support
+## 🤝 Contributing
 
-Issues and pull requests are welcome on the [GitHub repo](https://github.com/poisonednumber/Scanner-map). For help, open an issue or reach **poisonednumber** on Discord.
+Issues and pull requests are welcome on [GitHub](https://github.com/Dreikor17/Scanner-map). Thanks to **poisonednumber** for the original project.
 
 ## 📜 License
 
-[MIT](LICENSE) © the Scanner Map contributors.
+MIT, as declared by the original project in `package.json`.

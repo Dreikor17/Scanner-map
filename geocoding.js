@@ -329,7 +329,7 @@ function addressAnchoredInTranscript(address, transcript) {
  */
 async function callLLM(prompt, opts = {}) {
   const maxTokens = opts.maxTokens || 800;
-  const timeoutMs = opts.timeoutMs || (parseInt(process.env.AI_EXTRACT_TIMEOUT_MS, 10) || 30000);
+  const timeoutMs = opts.timeoutMs || (parseInt(process.env.AI_EXTRACT_TIMEOUT_MS, 10) || 90000);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => {
     logger.warn(`[Geocoding] AI request timed out after ${timeoutMs / 1000}s.`);
@@ -490,7 +490,7 @@ Transcript (from ${town}):
 
     // Add AbortController for timeout
     const controller = new AbortController();
-    const AI_TIMEOUT_MS = parseInt(process.env.AI_EXTRACT_TIMEOUT_MS, 10) || 30000;
+    const AI_TIMEOUT_MS = parseInt(process.env.AI_EXTRACT_TIMEOUT_MS, 10) || 90000; // room for a local model to load
     const timeoutId = setTimeout(() => {
         logger.warn(`[Geocoding] AI request timed out after ${AI_TIMEOUT_MS / 1000}s for address extraction.`);
         controller.abort();

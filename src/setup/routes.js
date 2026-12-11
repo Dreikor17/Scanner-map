@@ -56,6 +56,12 @@ function safeStatus() {
   // When launched via start.bat/start.sh we can self-restart into the full app
   // after setup, so the wizard can offer a one-click "Start Scanner Map".
   out.launcher = !!process.env.SCANNER_LAUNCHER;
+  // In Docker the ports and the Python environment are fixed by the image.
+  out.docker = !!process.env.SCANNER_MAP_DOCKER;
+  if (out.docker) {
+    out.config.WEBSERVER_PORT = process.env.WEBSERVER_PORT || '8080';
+    out.config.BOT_PORT = process.env.BOT_PORT || '3306';
+  }
   return out;
 }
 
