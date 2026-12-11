@@ -352,19 +352,28 @@
       title: 'Geocoding',
       render(c) {
         c.appendChild(el('h1', {}, 'Geocoding Provider'));
-        c.appendChild(el('p', { class: 'lead' }, 'Turns extracted addresses into map coordinates. Keys stay on the server and are never exposed to browsers.'));
-        c.appendChild(cardChoice('__geo_provider', [
-          { value: 'google', icon: '🗺️', title: 'Google Maps', desc: 'Most accurate. Requires a billing-enabled Google Cloud key.' },
-          { value: 'locationiq', icon: '📍', title: 'LocationIQ', desc: 'Generous free tier. Great for hobby setups.' },
+        c.appendChild(el('p', { class: 'lead' }, 'Turns extracted addresses into map coordinates. Keys stay on the server and are never sent to browsers.'));
+        c.appendChild(cardChoice('GEOCODING_PROVIDER', [
+          { value: 'free', icon: '🆓', title: 'Free (recommended)', desc: 'No key, no bill. US Census for street addresses, OpenStreetMap for intersections and places.' },
+          { value: 'locationiq', icon: '📍', title: 'LocationIQ', desc: 'API key. Free tier, then paid.' },
+          { value: 'google', icon: '🗺️', title: 'Google Maps', desc: 'API key on a billing-enabled Google Cloud account. Charged per lookup.' },
         ]));
-        if (!get('__geo_provider')) set('__geo_provider', get('GOOGLE_MAPS_API_KEY') || state['__secretSet_GOOGLE_MAPS_API_KEY'] ? 'google' : 'locationiq');
-        const provider = get('__geo_provider');
-        if (provider === 'google') {
-          c.appendChild(textField('GOOGLE_MAPS_API_KEY', 'Google Maps API key', 'Enable the Geocoding API + Places API in Google Cloud.', { password: true }));
-          c.appendChild(testButton('Test Google key', () => api('/api/setup/test/geocoding', { method: 'POST', body: JSON.stringify({ provider: 'google', key: get('GOOGLE_MAPS_API_KEY') }) }), (r) => r.sample));
+        if (!get('GEOCODING_PROVIDER')) set('GEOCODING_PROVIDER', 'free');
+        const provider = get('GEOCODING_PROVIDER');
+        if (provider === 'free') {
+          c.appendChild(infoBox('Uses the public US Census Geocoder and OpenStreetMap. Lookups to the public OpenStreetMap server are spaced one per second, as its usage policy asks. ' +
+            'If you run your own Nominatim server, enter its address below.'));
+          c.appendChild(textField('NOMINATIM_URL', 'Nominatim server (optional)', 'Leave blank to use nominatim.openstreetmap.org.', { placeholder: 'https://nominatim.openstreetmap.org' }));
+          c.appendChild(testButton('Test free lookups', () => api('/api/setup/test/geocoding', { method: 'POST', body: JSON.stringify({ provider: 'free', nominatimUrl: get('NOMINATIM_URL') }) }), (r) => r.sample));
         } else {
-          c.appendChild(textField('LOCATIONIQ_API_KEY', 'LocationIQ API key', 'Get one free at locationiq.com.', { password: true }));
-          c.appendChild(testButton('Test LocationIQ key', () => api('/api/setup/test/geocoding', { method: 'POST', body: JSON.stringify({ provider: 'locationiq', key: get('LOCATIONIQ_API_KEY') }) }), (r) => r.sample));
+          if (provider === 'google') {
+            c.appendChild(textField('GOOGLE_MAPS_API_KEY', 'Google Maps API key', 'Enable the Geocoding API in Google Cloud.', { password: true }));
+            c.appendChild(testButton('Test Google key', () => api('/api/setup/test/geocoding', { method: 'POST', body: JSON.stringify({ provider: 'google', key: get('GOOGLE_MAPS_API_KEY') }) }), (r) => r.sample));
+          } else {
+            c.appendChild(textField('LOCATIONIQ_API_KEY', 'LocationIQ API key', 'Get one at locationiq.com.', { password: true }));
+            c.appendChild(testButton('Test LocationIQ key', () => api('/api/setup/test/geocoding', { method: 'POST', body: JSON.stringify({ provider: 'locationiq', key: get('LOCATIONIQ_API_KEY') }) }), (r) => r.sample));
+          }
+          c.appendChild(textField('GEOCODING_PAID_DAILY_LIMIT', 'Daily lookup limit', 'Paid lookups stop for the day after this many. Default 500.', { placeholder: '500' }));
         }
       },
     },
@@ -830,7 +839,7 @@
         };
         add('Location', `${get('GEOCODING_CITY')}, ${get('GEOCODING_STATE')}`);
         add('Map center', get('MAP_CENTER_LAT') ? `${get('MAP_CENTER_LAT')}, ${get('MAP_CENTER_LON')}` : 'default');
-        add('Geocoding', get('__geo_provider'));
+        add('Geocoding', get('GEOCODING_PROVIDER', 'free'));
         add('Transcription', get('TRANSCRIPTION_MODE'));
         add('AI provider', get('AI_PROVIDER'));
         add('Storage', get('STORAGE_MODE'));

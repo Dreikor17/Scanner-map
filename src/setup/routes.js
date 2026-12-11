@@ -15,6 +15,7 @@ const apiKeys = require('./apiKeys');
 const pythonEnv = require('./pythonEnv');
 const geoHelpers = require('./geoHelpers');
 const maintenance = require('./maintenance');
+const geo = require('../geo/providers');
 
 const log = createLogger('setup');
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
@@ -22,7 +23,8 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 
 const NON_SECRET_KEYS = [
   'SETUP_COMPLETE', 'BOT_PORT', 'WEBSERVER_PORT', 'PUBLIC_DOMAIN', 'TIMEZONE',
   'ENABLE_AUTH', 'STORAGE_MODE', 'LOCAL_AUDIO_DIR', 'S3_ENDPOINT', 'S3_REGION', 'S3_BUCKET_NAME',
-  'S3_FORCE_PATH_STYLE', 'S3_PUBLIC_BASE_URL', 'AUDIO_RETENTION_DAYS', 'GEOCODING_CITY',
+  'S3_FORCE_PATH_STYLE', 'S3_PUBLIC_BASE_URL', 'AUDIO_RETENTION_DAYS', 'GEOCODING_PROVIDER', 'GEOCODING_PAID_DAILY_LIMIT', 'NOMINATIM_URL',
+  'OVERPASS_URL', 'GEOCODING_SEARCH_RADIUS_KM', 'GEOCODING_CITY',
   'GEOCODING_STATE', 'GEOCODING_COUNTRY', 'GEOCODING_TARGET_COUNTIES', 'TARGET_CITIES_LIST',
   'MAP_CENTER_LAT', 'MAP_CENTER_LON', 'MAP_DEFAULT_ZOOM',
   'TRANSCRIPTION_MODE', 'TRANSCRIPTION_DEVICE', 'WHISPER_MODEL', 'FASTER_WHISPER_SERVER_URL',
@@ -93,7 +95,20 @@ async function runHealthChecks() {
   };
 }
 
-async function testGeocoding({ provider, key }) {
+async function testGeocoding({ provider, key, nominatimUrl }) {
+  if (!provider || provider === 'free') {
+    // Free path: the US Census Geocoder plus OpenStreetMap (public or self-hosted).
+    const env = { ...process.env, ...envFile.readValues(), NOMINATIM_URL: nominatimUrl || '' };
+    try {
+      const census = await geo.censusAddress('1600 Pennsylvania Ave NW, Washington, DC');
+      const osm = await geo.nominatimSearch('Washington, DC', env, { limit: 1 });
+      if (!census) return { ok: false, error: 'US Census Geocoder returned no match' };
+      if (!osm.length) return { ok: false, error: 'OpenStreetMap search returned no result' };
+      return { ok: true, sample: `Census: ${census.formatted_address} · OpenStreetMap: ${osm[0].formatted_address}` };
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+  }
   if (!key) return { ok: false, error: 'No API key provided' };
   const q = '1600 Amphitheatre Parkway, Mountain View, CA';
   try {

@@ -1379,35 +1379,21 @@ function createLocationIQDropdown(inputElement, scope) {
   // Insert dropdown after input
   inputElement.parentNode.insertBefore(dropdown, inputElement.nextSibling);
   
-  let searchTimeout = null;
   let selectedIndex = -1;
-  
-  // Add input event listener
-  inputElement.addEventListener('input', (e) => {
-    const query = e.target.value.trim();
-    
-    // Clear previous timeout
-    if (searchTimeout) {
-      clearTimeout(searchTimeout);
-    }
-    
-    // Hide dropdown if query is too short
-    if (query.length < appConfig.geocoding.minQueryLength) {
-      dropdown.style.display = 'none';
-      selectedIndex = -1;
-      return;
-    }
-    
-    // Debounce search
-    searchTimeout = setTimeout(() => {
-      searchLocationIQ(query, dropdown, inputElement, scope);
-    }, 300);
+
+  // Search when the user presses Enter (not on every keystroke): the free
+  // OpenStreetMap service doesn't allow search-as-you-type, and paid
+  // providers bill each request.
+  inputElement.addEventListener('input', () => {
+    dropdown.style.display = 'none';
+    selectedIndex = -1;
   });
-  
+
   // Handle keyboard navigation
   inputElement.addEventListener('keydown', (e) => {
     const items = dropdown.querySelectorAll('.locationiq-item');
-    
+    const open = dropdown.style.display !== 'none';
+
     switch (e.key) {
       case 'ArrowDown':
         e.preventDefault();
@@ -1419,19 +1405,25 @@ function createLocationIQDropdown(inputElement, scope) {
         selectedIndex = Math.max(selectedIndex - 1, -1);
         updateSelection(items, selectedIndex);
         break;
-      case 'Enter':
+      case 'Enter': {
         e.preventDefault();
-        if (selectedIndex >= 0 && items[selectedIndex]) {
+        if (open && selectedIndex >= 0 && items[selectedIndex]) {
           selectLocationIQItem(items[selectedIndex], inputElement, dropdown, scope);
+          break;
+        }
+        const query = inputElement.value.trim();
+        if (query.length >= appConfig.geocoding.minQueryLength) {
+          searchLocationIQ(query, dropdown, inputElement, scope);
         }
         break;
+      }
       case 'Escape':
         dropdown.style.display = 'none';
         selectedIndex = -1;
         break;
     }
   });
-  
+
   // Handle clicks outside dropdown
   document.addEventListener('click', (e) => {
     if (!inputElement.contains(e.target) && !dropdown.contains(e.target)) {
@@ -1451,14 +1443,9 @@ function createLocationIQDropdown(inputElement, scope) {
     const biasLat = mapCenter.lat;
     const biasLon = mapCenter.lng;
     
-    // Calculate viewbox around the bias point (roughly 50km radius)
-    const viewboxRadius = 0.5; // degrees (roughly 50km)
-    const viewbox = `${biasLon + viewboxRadius},${biasLat + viewboxRadius},${biasLon - viewboxRadius},${biasLat - viewboxRadius}`;
-    
-    console.log('[LocationIQ] Viewbox created:', viewbox, 'around point:', biasLat, biasLon);
-    
-    // Use the server-side geocoding proxy so API keys never reach the browser.
-    const apiUrl = `/api/geocode/search?q=${encodeURIComponent(query)}`;
+    // Server-side geocoding proxy (keys never reach the browser); results are
+    // biased toward the current map view.
+    const apiUrl = `/api/geocode/search?q=${encodeURIComponent(query)}&lat=${biasLat}&lon=${biasLon}`;
     const response = await fetch(apiUrl);
 
     if (!response.ok) {
@@ -1664,15 +1651,15 @@ async function startAddressSearch(callId, originalMarker, modal) {
   document.body.appendChild(banner);
 
   const confirmBtn = document.getElementById('confirm-address');
-  let newLocation = previewMarker.getLatLng();
-  let newAddress = '';
+  // Filled in by the search dropdown when the user picks a result.
+  const searchScope = { newAddress: '', newLocation: previewMarker.getLatLng(), previewMarker, confirmBtn };
 
   try {
     // Create input element for autocomplete
     const searchContainer = document.getElementById('address-search-container');
     const inputElement = document.createElement('input');
     inputElement.type = 'text';
-    inputElement.placeholder = 'Enter address...';
+    inputElement.placeholder = 'Type an address, then press Enter';
     inputElement.style.cssText = `
       width: 100%;
       padding: 8px 10px;
@@ -1686,72 +1673,8 @@ async function startAddressSearch(callId, originalMarker, modal) {
     `;
     searchContainer.appendChild(inputElement);
 
-    // Initialize autocomplete based on available providers
-    let autocompleteProvider = null;
-    let autocompleteDropdown = null;
-
-    // Address autocomplete now goes through the server-side proxy (/api/geocode/search)
-    // so API keys never reach the browser. We use the dropdown for whichever
-    // provider the server has configured.
-    const googleAvailable = false; // keys are no longer exposed to the client
-    const locationiqAvailable = !!appConfig.geocoding.provider;
-
-    if (googleAvailable) {
-      console.log('[Address Search] Using Google Places Autocomplete');
-      autocompleteProvider = 'google';
-      
-      // Create Google Places autocomplete
-      const autocomplete = new google.maps.places.Autocomplete(inputElement, {
-        componentRestrictions: { country: "us" },
-        fields: ['geometry', 'formatted_address']
-      });
-
-      // Add listener for place selection
-      autocomplete.addListener('place_changed', () => {
-        console.log('[Address Search] Google place changed event triggered');
-        const place = autocomplete.getPlace();
-        console.log('[Address Search] Selected Google place:', place);
-        
-        if (!place.geometry || !place.geometry.location) {
-          console.error('[Address Search] No geometry data in Google place:', place);
-          showNotification('No location data available for selected place.', 'error');
-          return;
-        }
-
-        newAddress = place.formatted_address;
-        newLocation = L.latLng(
-          place.geometry.location.lat(),
-          place.geometry.location.lng()
-        );
-
-        console.log('[Address Search] New location set:', newLocation);
-        console.log('[Address Search] New address:', newAddress);
-
-        previewMarker.setLatLng(newLocation);
-        map.setView(newLocation, 17);
-        confirmBtn.style.opacity = '1';
-        confirmBtn.style.pointerEvents = 'auto';
-        
-        console.log('[Address Search] Confirm button enabled');
-      });
-
-    } else if (locationiqAvailable) {
-      console.log('[Address Search] Using LocationIQ Autocomplete');
-      autocompleteProvider = 'locationiq';
-      
-      // Create scope object to pass variables
-      const scope = { newAddress, newLocation, previewMarker, confirmBtn };
-      
-      // Create LocationIQ autocomplete dropdown
-      autocompleteDropdown = createLocationIQDropdown(inputElement, scope);
-      
-    } else {
-      console.error('[Address Search] No autocomplete providers available');
-      showNotification("No address search providers available. Please check API configuration.", "error");
-      banner.remove();
-      markerGroups.addLayer(originalMarker);
-      return;
-    }
+    // Address search goes through the server (/api/geocode/search).
+    createLocationIQDropdown(inputElement, searchScope);
 
     // Focus the input
     inputElement.focus();
@@ -1771,54 +1694,6 @@ async function startAddressSearch(callId, originalMarker, modal) {
     return;
   }
 
-  function getOriginalAddress(lat, lng) {
-    // Try Google first if available, then LocationIQ as fallback
-    if (appConfig.geocoding.googleApiKey) {
-      return fetch(`https://maps.googleapis.com/maps/api/geocode/json?latlng=${lat},${lng}&key=${appConfig.geocoding.googleApiKey}`)
-        .then(res => res.json())
-        .then(data => {
-          if (data.results && data.results.length > 0) {
-            return data.results[0].formatted_address;
-          } else {
-            // Fallback to LocationIQ if Google returns no results
-            return getLocationIQReverseGeocode(lat, lng);
-          }
-        })
-        .catch(err => {
-          console.error('Google reverse geocode error:', err);
-          // Fallback to LocationIQ
-          return getLocationIQReverseGeocode(lat, lng);
-        });
-    } else if (appConfig.geocoding.locationiqApiKey) {
-      return getLocationIQReverseGeocode(lat, lng);
-    } else {
-      return Promise.resolve(`Unknown (${lat}, ${lng})`);
-    }
-  }
-
-  function getLocationIQReverseGeocode(lat, lng) {
-    const params = new URLSearchParams({
-      key: appConfig.geocoding.locationiqApiKey,
-      lat: lat,
-      lon: lng,
-      format: 'json'
-    });
-    
-    return fetch(`https://us1.locationiq.com/v1/reverse?${params}`)
-      .then(res => res.json())
-      .then(data => {
-        if (data.display_name) {
-          return data.display_name;
-        } else {
-          return `Unknown (${lat}, ${lng})`;
-        }
-      })
-      .catch(err => {
-        console.error('LocationIQ reverse geocode error:', err);
-        return `Unknown (${lat}, ${lng})`;
-      });
-  }
-
   function logCorrection(originalAddress, newAddress) {
     const logData = {
       timestamp: new Date().toISOString(),
@@ -1828,8 +1703,8 @@ async function startAddressSearch(callId, originalMarker, modal) {
       originalLocation,
       originalAddress,
       newLocation: {
-        lat: newLocation.lat,
-        lng: newLocation.lng
+        lat: searchScope.newLocation.lat,
+        lng: searchScope.newLocation.lng
       },
       newAddress,
       action: 'location_correction'
@@ -1858,6 +1733,8 @@ async function startAddressSearch(callId, originalMarker, modal) {
 
     confirmBtn.textContent = 'Updating...';
     confirmBtn.disabled = true;
+    const newLocation = searchScope.newLocation;
+    const newAddress = searchScope.newAddress;
 
     getOriginalAddress(originalLocation.lat, originalLocation.lng)
       .then(originalAddress => {
@@ -1904,17 +1781,11 @@ async function startAddressSearch(callId, originalMarker, modal) {
     markerGroups.addLayer(originalMarker);
   });
 }
-// Helper function for reverse geocoding
+// Reverse geocoding via the server (keys never reach the browser)
 function getOriginalAddress(lat, lng) {
-  return fetch(`https://maps.googleapis.com/maps/api/geocode/json?latlng=${lat},${lng}&key=${appConfig.geocoding.googleApiKey}`)
+  return fetch(`/api/geocode/reverse?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}`)
     .then(res => res.json())
-    .then(data => {
-      if (data.results && data.results.length > 0) {
-        return data.results[0].formatted_address;
-      } else {
-        return `Unknown (${lat}, ${lng})`;
-      }
-    })
+    .then(data => data.label || `Unknown (${lat}, ${lng})`)
     .catch(err => {
       console.error('Reverse geocode error:', err);
       return `Unknown (${lat}, ${lng})`;

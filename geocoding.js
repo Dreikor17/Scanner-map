@@ -1,4 +1,4 @@
-// geocoding.js - Address extraction and geocoding module (using LocationIQ)
+// geocoding.js - Address extraction (LLM) and geocoding (free by default; see src/geo/providers.js)
 
 require('dotenv').config();
 const fetch = require('node-fetch');
@@ -6,6 +6,7 @@ const winston = require('winston');
 const moment = require('moment-timezone');
 const fs = require('fs');
 const path = require('path');
+const geo = require('./src/geo/providers');
 
 // Environment variables - strict loading from .env only
 const {
@@ -47,30 +48,14 @@ if (AI_PROVIDER.toLowerCase() === 'openai') {
 }
 // --- END VALIDATION ---
 
-// Validate required environment variables
-// Check if we have at least one geocoding API key
-const hasGoogleMaps = !!GOOGLE_MAPS_API_KEY;
-const hasLocationIQ = !!LOCATIONIQ_API_KEY;
-
-if (!hasGoogleMaps && !hasLocationIQ) {
-  console.error('ERROR: At least one geocoding API key is required (GOOGLE_MAPS_API_KEY or LOCATIONIQ_API_KEY)');
-  process.exit(1);
+// Geocoding provider: 'free' (default, no key), 'locationiq' or 'google'.
+const geocodingProvider = geo.providerName(process.env);
+if (geocodingProvider === 'google' && !GOOGLE_MAPS_API_KEY) {
+  console.warn('[Geocoding] GEOCODING_PROVIDER=google but GOOGLE_MAPS_API_KEY is empty - addresses will not be geocoded.');
+} else if (geocodingProvider === 'locationiq' && !LOCATIONIQ_API_KEY) {
+  console.warn('[Geocoding] GEOCODING_PROVIDER=locationiq but LOCATIONIQ_API_KEY is empty - addresses will not be geocoded.');
 }
-
-// Determine which provider to use and validate required variables
-let geocodingProvider = null;
-
-if (hasGoogleMaps && hasLocationIQ) {
-  // Both available - prefer LocationIQ for consistency with existing setup
-  geocodingProvider = 'locationiq';
-  console.log('[Geocoding] Both Google Maps and LocationIQ available, using LocationIQ');
-} else if (hasLocationIQ) {
-  geocodingProvider = 'locationiq';
-  console.log('[Geocoding] Using LocationIQ for geocoding');
-} else if (hasGoogleMaps) {
-  geocodingProvider = 'google';
-  console.log('[Geocoding] Using Google Maps for geocoding');
-}
+console.log(`[Geocoding] Provider: ${geocodingProvider}${geocodingProvider === 'free' ? ' (US Census + OpenStreetMap, no key)' : ''}`);
 
 // Validate required environment variables based on provider
 const requiredVars = ['GEOCODING_STATE', 'GEOCODING_COUNTRY', 'GEOCODING_CITY', 'GEOCODING_TARGET_COUNTIES'];
@@ -89,7 +74,6 @@ if (!process.env.GEOCODING_TARGET_COUNTIES) process.env.GEOCODING_TARGET_COUNTIE
 
 // Parse target counties into array
 const TARGET_COUNTIES = process.env.GEOCODING_TARGET_COUNTIES.split(',').map(county => county.trim());
-const COUNTRY_CODES = process.env.GEOCODING_COUNTRY; // LocationIQ uses country codes
 
 // Logger setup (remains the same)
 const logger = winston.createLogger({
@@ -623,131 +607,105 @@ Transcript (from ${town}):
 }
 
 /**
- * Geocodes an address using LocationIQ's Geocoding API, filtering for specific results.
+ * Geocode an extracted address with the configured provider and keep it only
+ * if it is specific enough and inside the target counties/cities.
  * @param {string} address - The address query string.
- * @returns {Promise<{ lat: number, lng: number, formatted_address: string, county: string } | null>} - Geocoded data or null.
+ * @returns {Promise<{ lat: number, lng: number, formatted_address: string, county: string } | null>}
  */
 async function geocodeAddress(address) {
-  // 1. Input Validation
   if (!address || address.trim() === '') {
     logger.info('No address provided for geocoding.');
     return null;
   }
 
-  // Check which geocoding provider to use
-  if (geocodingProvider === 'locationiq') {
-    return await geocodeAddressWithLocationIQ(address);
-  } else if (geocodingProvider === 'google') {
-    return await geocodeAddressWithGoogleMaps(address);
-  } else {
-    logger.error('No geocoding API key available');
+  try {
+    if (geocodingProvider === 'google') {
+      if (!GOOGLE_MAPS_API_KEY || !geo.takePaidBudget(process.env)) return null;
+      return await geocodeAddressWithGoogleMaps(address);
+    }
+    if (geocodingProvider === 'locationiq') {
+      const hits = await geo.locationiqSearch(address, process.env, { limit: 1 });
+      if (!hits.length) {
+        logger.warn(`LocationIQ returned no results for address: "${address}"`);
+        return null;
+      }
+      return acceptOsmResult(hits[0]);
+    }
+    return await geocodeAddressFree(address);
+  } catch (error) {
+    logger.error(`Error geocoding "${address}" (${geocodingProvider}): ${error.message}`);
     return null;
   }
 }
 
-async function geocodeAddressWithLocationIQ(address) {
-  // 2. Prepare API Request
-  const endpoint = `https://us1.locationiq.com/v1/search`;
-  const params = new URLSearchParams({
-    q: address,
-    key: LOCATIONIQ_API_KEY,
-    format: 'json',
-    addressdetails: '1',
-    normalizeaddress: '1',
-    countrycodes: COUNTRY_CODES,
-    limit: '1'
-  });
-
+/**
+ * Free path: house-number addresses go to the US Census Geocoder, intersections
+ * are solved from OpenStreetMap road data, and everything else (or anything
+ * those miss) goes to OpenStreetMap Nominatim.
+ */
+async function geocodeAddressFree(address) {
+  const kind = geo.classifyAddress(address);
+  let hit = null;
   try {
-    // 3. Make API Call
-    const response = await fetch(`${endpoint}?${params.toString()}`);
-    if (!response.ok) {
-      logger.error(`LocationIQ API error: ${response.status} ${response.statusText}`);
-      const errorBody = await response.text();
-      logger.error(`LocationIQ Error Body: ${errorBody} for query: "${address}"`);
-      return null;
-    }
+    if (kind === 'address') hit = await geo.censusAddress(address);
+    else if (kind === 'intersection') hit = await geo.intersection(address, process.env);
+  } catch (e) {
+    logger.warn(`[Geocoding] ${kind} lookup failed for "${address}": ${e.message}`);
+  }
+  if (hit) return applyAreaFilters(hit);
 
-    // 4. Parse Response
-    const data = await response.json();
-    if (!Array.isArray(data) || data.length === 0) {
-      logger.warn(`LocationIQ API returned no results for address: "${address}"`);
-      return null;
-    }
-
-    const result = data[0];
-
-    // Extract key fields
-    const lat = parseFloat(result.lat);
-    const lon = parseFloat(result.lon);
-    const display_name = result.display_name;
-    const resultType = result.type;
-    const resultClass = result.class;
-    const addressDetails = result.address || {};
-    const county = addressDetails.county || null;
-
-    // Basic check for essential coordinates and display name
-    if (isNaN(lat) || isNaN(lon) || !display_name) {
-       logger.warn(`LocationIQ response missing essential fields (lat/lon/display_name) for address: "${address}"`);
-       return null;
-    }
-
-    // --- START: Final Revised Filtering Logic ---
-
-    // 5. Specificity Filtering - Require road info unless it's a specific non-admin place/highway.
-    const hasRoadInfo = !!(addressDetails.road);
-    const isCityAdminType = ['city', 'town', 'village', 'municipality', 'administrative', 'county', 'state', 'postcode'].includes(resultType);
-
-    // Is it a highway/intersection? (Specific enough)
-    const isHighwayOrIntersection = (resultClass === 'highway' || resultType === 'intersection');
-
-    // Is it classified as a 'place' BUT NOT also typed as a city/admin area? (Specific enough POI)
-    const isSpecificPlace = (resultClass === 'place' && !isCityAdminType);
-
-    // If there is NO road information AND it's NOT a specific place AND it's NOT a highway/intersection, filter it out.
-    if (!hasRoadInfo && !isSpecificPlace && !isHighwayOrIntersection) {
-        logger.info(`[Filter Action] Skipping result lacking road info and not a specific place/highway (Type: ${resultType}, Class: ${resultClass}): "${display_name}"`);
-        return null;
-    }
-
-    // --- END: Final Revised Filtering Logic ---
-
-
-    // 6. Target County Filtering (normalized: case-insensitive, ignores the
-    //    "County"/"Parish" suffix so "Montgomery" matches "Montgomery County").
-    if (!county || !isTargetCounty(county)) {
-      const countiesList = TARGET_COUNTIES.join(' or ');
-      if (!county) {
-        logger.warn(`[Filter Action] Specific address "${display_name}" OK but LocationIQ did not return county information. Cannot verify target county.`);
-      } else {
-        logger.warn(`[Filter Action] Specific address "${display_name}" OK but geocoded county "${county}" is not within target counties: ${countiesList}.`);
-      }
-      return null;
-    }
-
-    // 6b. Target City Filtering (only if a TARGET_CITIES_LIST was configured).
-    if (TARGET_CITY_SET.size) {
-      const cityName = addressDetails.city || addressDetails.town || addressDetails.village
-        || addressDetails.hamlet || addressDetails.municipality || '';
-      if (!isTargetCity(cityName)) {
-        logger.warn(`[Filter Action] Address "${display_name}" is in target county but city "${cityName || 'unknown'}" is not in TARGET_CITIES_LIST. Skipping (won't plot).`);
-        return null;
-      }
-    }
-
-    // 7. Success: Return Formatted Result
-    logger.info(`Geocoded Address: "${display_name}" with coordinates (${lat}, ${lon}) in ${county}`);
-    return {
-        lat: lat,
-        lng: lon,
-        formatted_address: display_name,
-        county: county
-    };
-
-  } catch (error) {
-    logger.error(`Unexpected error in geocodeAddressWithLocationIQ for query "${address}": ${error.message}`, { stack: error.stack });
+  const results = await geo.nominatimSearch(address, process.env, { limit: 1 });
+  if (!results.length) {
+    logger.warn(`OpenStreetMap returned no results for address: "${address}"`);
     return null;
   }
+  return acceptOsmResult(results[0]);
+}
+
+/**
+ * Nominatim-style result (OpenStreetMap or LocationIQ): require a street or a
+ * specific place, then apply the county/city filters.
+ */
+function acceptOsmResult(result) {
+  const { lat, lng, formatted_address: displayName, osmType, osmClass, road } = result;
+  if (isNaN(lat) || isNaN(lng) || !displayName) {
+    logger.warn('Geocoder response missing lat/lon/display name.');
+    return null;
+  }
+
+  const isCityAdminType = ['city', 'town', 'village', 'municipality', 'administrative', 'county', 'state', 'postcode'].includes(osmType);
+  const isHighwayOrIntersection = (osmClass === 'highway' || osmType === 'intersection');
+  const isSpecificPlace = (osmClass === 'place' && !isCityAdminType) || (!!osmClass && !['place', 'boundary'].includes(osmClass) && !isCityAdminType);
+  if (!road && !isSpecificPlace && !isHighwayOrIntersection) {
+    logger.info(`[Filter Action] Skipping result lacking road info and not a specific place/highway (Type: ${osmType}, Class: ${osmClass}): "${displayName}"`);
+    return null;
+  }
+
+  return applyAreaFilters(result);
+}
+
+/** Keep only results inside the target counties (and target cities, if set). */
+function applyAreaFilters(result) {
+  const { lat, lng, formatted_address: displayName, county, city } = result;
+
+  // Normalized match: case-insensitive and ignores the "County"/"Parish" suffix.
+  if (TARGET_COUNTY_SET.size && (!county || !isTargetCounty(county))) {
+    const countiesList = TARGET_COUNTIES.join(' or ');
+    if (!county) {
+      logger.warn(`[Filter Action] "${displayName}" has no county information. Cannot verify target county.`);
+    } else {
+      logger.warn(`[Filter Action] "${displayName}" is in "${county}", not within target counties: ${countiesList}.`);
+    }
+    return null;
+  }
+
+  if (TARGET_CITY_SET.size && !isTargetCity(city)) {
+    logger.warn(`[Filter Action] "${displayName}" is in target county but city "${city || 'unknown'}" is not in TARGET_CITIES_LIST. Skipping (won't plot).`);
+    return null;
+  }
+
+  logger.info(`Geocoded Address: "${displayName}" with coordinates (${lat}, ${lng}) in ${county || 'unknown county'}`);
+  return { lat, lng, formatted_address: displayName, county };
 }
 
 async function geocodeAddressWithGoogleMaps(address) {

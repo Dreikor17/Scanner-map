@@ -17,6 +17,7 @@ const { createStorage, isDbMode, buildKey } = require('./src/storage');
 const { mountSetup } = require('./src/setup/routes');
 const { runMigrations } = require('./src/db/migrations');
 const { getPublicBaseUrl } = require('./src/utils/publicUrl');
+const geo = require('./src/geo/providers');
 
 const logsDir = path.join(__dirname, 'logs');
 if (!fs.existsSync(logsDir)) {
@@ -32,9 +33,6 @@ const {
   ENABLE_AUTH, // New environment variable for toggling authentication
   SESSION_DURATION_DAYS = "7", // Default 7 days if not specified
   MAX_SESSIONS_PER_USER = "5", // Default 5 sessions if not specified
-  GOOGLE_MAPS_API_KEY = null,
-  // --- NEW: Geocoding API Keys ---
-  LOCATIONIQ_API_KEY = null,
   // --- NEW: Storage Env Vars ---
   STORAGE_MODE = 'local', // Default to local if not set
   S3_ENDPOINT,
@@ -60,24 +58,7 @@ if (missingVars.length > 0) {
   process.exit(1);
 }
 
-// Check for at least one geocoding API key (non-fatal: the map still renders,
-// only address autocomplete/geocoding is disabled without a key).
-if (!GOOGLE_MAPS_API_KEY && !LOCATIONIQ_API_KEY) {
-  console.warn('[Webserver] No geocoding API key set - address search/geocoding disabled. Add one in /setup.');
-}
-
-// Log geocoding API availability
-if (GOOGLE_MAPS_API_KEY) {
-  console.log('[Webserver] Google Maps API key found - Google Places autocomplete will be available');
-} else {
-  console.log('[Webserver] Google Maps API key not found - Google Places autocomplete will be disabled');
-}
-
-if (LOCATIONIQ_API_KEY) {
-  console.log('[Webserver] LocationIQ API key found - LocationIQ autocomplete will be available');
-} else {
-  console.log('[Webserver] LocationIQ API key not found - LocationIQ autocomplete will be disabled');
-}
+console.log(`[Webserver] Geocoding provider: ${geo.providerName(process.env)}`);
 
 const app = express();
 app.set('trust proxy', 1);
@@ -115,47 +96,38 @@ app.get('/api/config/map', (req, res) => {
   });
 });
 
-// --- Geocoding configuration (availability ONLY - keys stay server-side) ---
-// The browser no longer receives raw API keys; it calls the proxy routes below.
+// --- Geocoding (keys stay server-side; the browser only talks to these routes) ---
 app.get('/api/config/geocoding', (req, res) => {
-  res.json({
-    google: { available: !!GOOGLE_MAPS_API_KEY },
-    locationiq: { available: !!LOCATIONIQ_API_KEY },
-    // Provider the client should use for autocomplete via the proxy.
-    provider: GOOGLE_MAPS_API_KEY ? 'google' : (LOCATIONIQ_API_KEY ? 'locationiq' : null),
-  });
+  res.json({ provider: geo.providerName(process.env) });
 });
 
-// --- Server-side geocoding proxy: forward autocomplete/search without leaking keys ---
+// Address search for the map's search box and manual plotting. The browser
+// calls this when the user presses Enter, not on every keystroke.
 app.get('/api/geocode/search', async (req, res) => {
   const q = (req.query.q || '').toString().trim();
   if (q.length < 3) return res.json({ results: [] });
+  const lat = parseFloat(req.query.lat);
+  const lon = parseFloat(req.query.lon);
+  const near = Number.isFinite(lat) && Number.isFinite(lon) ? { lat, lon } : undefined;
   try {
-    if (GOOGLE_MAPS_API_KEY) {
-      const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(q)}&key=${GOOGLE_MAPS_API_KEY}`;
-      const r = await fetch(url, { timeout: 10000 });
-      const j = await r.json();
-      const results = (j.results || []).map((x) => ({
-        label: x.formatted_address,
-        lat: x.geometry?.location?.lat,
-        lon: x.geometry?.location?.lng,
-      }));
-      return res.json({ results });
-    }
-    if (LOCATIONIQ_API_KEY) {
-      const url = `https://us1.locationiq.com/v1/autocomplete?key=${LOCATIONIQ_API_KEY}&q=${encodeURIComponent(q)}&limit=5&dedupe=1`;
-      const r = await fetch(url, { timeout: 10000 });
-      const j = await r.json();
-      const results = (Array.isArray(j) ? j : []).map((x) => ({
-        label: x.display_name,
-        lat: parseFloat(x.lat),
-        lon: parseFloat(x.lon),
-      }));
-      return res.json({ results });
-    }
-    return res.json({ results: [], error: 'No geocoding provider configured' });
+    const hits = await geo.search(q, process.env, { near });
+    res.json({
+      results: hits.map((h) => ({ label: h.formatted_address, lat: h.lat, lon: h.lng })),
+    });
   } catch (e) {
     res.status(502).json({ results: [], error: e.message });
+  }
+});
+
+app.get('/api/geocode/reverse', async (req, res) => {
+  const lat = parseFloat(req.query.lat);
+  const lon = parseFloat(req.query.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return res.status(400).json({ error: 'lat and lon required' });
+  try {
+    const hit = await geo.reverse(lat, lon, process.env);
+    res.json({ label: hit ? hit.formatted_address : null });
+  } catch (e) {
+    res.status(502).json({ label: null, error: e.message });
   }
 });
 

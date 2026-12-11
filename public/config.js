@@ -128,8 +128,6 @@ const config = {
   
   // Geocoding settings
   geocoding: {
-    googleApiKey: null, // Will be set dynamically
-    locationiqApiKey: null, // Will be set dynamically
     defaultArea: {
       lat: 39.078925, 
       lng: -76.933018
@@ -167,18 +165,9 @@ async function fetchGeocodingConfig() {
     const response = await fetch('/api/config/geocoding');
     const data = await response.json();
 
-    // Keys are no longer sent to the browser. We only learn which provider is
-    // available; all geocoding/autocomplete goes through /api/geocode/search.
-    config.geocoding.provider = data.provider || null;
-    config.geocoding.googleAvailable = !!(data.google && data.google.available);
-    config.geocoding.locationiqAvailable = !!(data.locationiq && data.locationiq.available);
-
-    const availableProviders = [];
-    if (config.geocoding.googleAvailable) availableProviders.push('Google');
-    if (config.geocoding.locationiqAvailable) availableProviders.push('LocationIQ');
-
-    console.log(`[Config] Geocoding via server proxy. Providers: ${availableProviders.join(', ') || 'none'}`);
-    
+    // Keys are never sent to the browser; all lookups go through the server.
+    config.geocoding.provider = data.provider || 'free';
+    console.log(`[Config] Geocoding via server (${config.geocoding.provider})`);
   } catch (error) {
     console.error('Error fetching geocoding configuration:', error);
   }

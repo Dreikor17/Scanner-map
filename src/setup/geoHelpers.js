@@ -3,8 +3,12 @@
 const fetch = require('node-fetch');
 const { createLogger } = require('../logger');
 const envFile = require('./envFile');
+const geo = require('../geo/providers');
 
 const log = createLogger('geo-helpers');
+
+// Live .env values win over the process environment (the wizard edits .env).
+const currentEnv = () => ({ ...process.env, ...envFile.readValues() });
 
 const US_STATES = {
   AL: 'Alabama', AK: 'Alaska', AZ: 'Arizona', AR: 'Arkansas', CA: 'California', CO: 'Colorado',
@@ -27,36 +31,25 @@ function fullStateName(state) {
 }
 
 /**
- * Reverse geocode lat/lon to {city, state, county, country} using the
- * configured provider, falling back to OSM Nominatim (no key required).
+ * Reverse geocode lat/lon to {city, state, county, country}. Uses Google only
+ * when it is the chosen provider; otherwise OpenStreetMap (no key).
  */
 async function reverseGeocode(lat, lon) {
-  const env = envFile.readValues();
-  try {
-    if (env.GOOGLE_MAPS_API_KEY) {
+  const env = currentEnv();
+  if (geo.providerName(env) === 'google' && env.GOOGLE_MAPS_API_KEY && geo.takePaidBudget(env)) {
+    try {
       const url = `https://maps.googleapis.com/maps/api/geocode/json?latlng=${lat},${lon}&key=${env.GOOGLE_MAPS_API_KEY}`;
       const r = await fetch(url, { timeout: 10000 });
       const j = await r.json();
-      if (j.status === 'OK' && j.results[0]) {
-        return parseGoogle(j.results[0], lat, lon);
-      }
+      if (j.status === 'OK' && j.results[0]) return parseGoogle(j.results[0], lat, lon);
+    } catch (e) {
+      log.warn(`google reverse geocode failed: ${e.message}`);
     }
-    if (env.LOCATIONIQ_API_KEY) {
-      const url = `https://us1.locationiq.com/v1/reverse?key=${env.LOCATIONIQ_API_KEY}&lat=${lat}&lon=${lon}&format=json&normalizeaddress=1`;
-      const r = await fetch(url, { timeout: 10000 });
-      const j = await r.json();
-      if (j && j.address) return parseNominatim(j, lat, lon);
-    }
-  } catch (e) {
-    log.warn(`provider reverse geocode failed: ${e.message}`);
   }
 
-  // Fallback: OSM Nominatim (be polite with a UA)
   try {
-    const url = `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lon}&format=json&zoom=10&addressdetails=1`;
-    const r = await fetch(url, { timeout: 10000, headers: { 'User-Agent': 'ScannerMap-Setup/2.0' } });
-    const j = await r.json();
-    if (j && j.address) return parseNominatim(j, lat, lon);
+    const hit = await geo.nominatimReverse(lat, lon, env, 10);
+    if (hit) return parseNominatim({ address: hit.address }, lat, lon);
   } catch (e) {
     log.warn(`nominatim reverse geocode failed: ${e.message}`);
   }
@@ -95,39 +88,36 @@ function parseNominatim(j, lat, lon) {
 }
 
 /**
- * Forward geocode a free-text query (city or address) to coordinates.
- * Works WITHOUT any API key by falling back to OSM Nominatim, so it can be used
- * on the very first wizard step before a provider key is entered.
+ * Forward geocode a free-text query (city or address) to coordinates. Works
+ * without any API key, so it can run on the very first wizard step.
  * @param {string} query
  */
 async function forwardGeocode(query) {
   const q = (query || '').toString().trim();
   if (q.length < 3) return { ok: false, error: 'Type at least 3 characters', results: [] };
-  const env = envFile.readValues();
-  try {
-    if (env.GOOGLE_MAPS_API_KEY) {
+  const env = currentEnv();
+  if (geo.providerName(env) === 'google' && env.GOOGLE_MAPS_API_KEY && geo.takePaidBudget(env)) {
+    try {
       const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(q)}&key=${env.GOOGLE_MAPS_API_KEY}`;
       const r = await fetch(url, { timeout: 10000 });
       const j = await r.json();
       if (j.status === 'OK') {
         return { ok: true, results: (j.results || []).slice(0, 6).map((x) => normFromGoogle(x)) };
       }
-    } else if (env.LOCATIONIQ_API_KEY) {
-      const url = `https://us1.locationiq.com/v1/search?key=${env.LOCATIONIQ_API_KEY}&q=${encodeURIComponent(q)}&format=json&addressdetails=1&limit=6&normalizeaddress=1`;
-      const r = await fetch(url, { timeout: 10000 });
-      const j = await r.json();
-      if (Array.isArray(j)) return { ok: true, results: j.map((x) => normFromNominatim(x)) };
+    } catch (e) {
+      log.warn(`google forward geocode failed: ${e.message}`);
     }
-  } catch (e) {
-    log.warn(`provider forward geocode failed: ${e.message}`);
   }
 
-  // Keyless fallback: OSM Nominatim
   try {
-    const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(q)}&format=json&addressdetails=1&limit=6`;
-    const r = await fetch(url, { timeout: 10000, headers: { 'User-Agent': 'ScannerMap-Setup/2.0' } });
-    const j = await r.json();
-    if (Array.isArray(j)) return { ok: true, results: j.map((x) => normFromNominatim(x)) };
+    const hits = await geo.nominatimSearch(q, env, { limit: 6 });
+    return {
+      ok: true,
+      results: hits.map((h) => {
+        const parsed = parseNominatim({ address: h.address }, h.lat, h.lng);
+        return { label: h.formatted_address, lat: h.lat, lon: h.lng, city: parsed.city, county: parsed.county, state: parsed.state, country: parsed.country };
+      }),
+    };
   } catch (e) {
     log.warn(`nominatim forward geocode failed: ${e.message}`);
   }
@@ -139,13 +129,6 @@ function normFromGoogle(x) {
   const lon = x.geometry?.location?.lng;
   const parsed = parseGoogle(x, lat, lon);
   return { label: x.formatted_address, lat, lon, city: parsed.city, county: parsed.county, state: parsed.state, country: parsed.country };
-}
-
-function normFromNominatim(x) {
-  const lat = parseFloat(x.lat);
-  const lon = parseFloat(x.lon);
-  const parsed = parseNominatim(x, lat, lon);
-  return { label: x.display_name, lat, lon, city: parsed.city, county: parsed.county, state: parsed.state, country: parsed.country };
 }
 
 /**
@@ -174,14 +157,7 @@ async function citiesInCounties({ state, counties }) {
       );
       out tags;`;
     try {
-      const r = await fetch('https://overpass-api.de/api/interpreter', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'ScannerMap-Setup/2.0' },
-        body: `data=${encodeURIComponent(query)}`,
-        timeout: 60000,
-      });
-      if (!r.ok) { perCounty[county] = { error: `HTTP ${r.status}` }; continue; }
-      const j = await r.json();
+      const j = await geo.overpassQuery(query, currentEnv(), { timeout: 60000 });
       const names = (j.elements || [])
         .map((el) => el.tags && el.tags.name)
         .filter(Boolean);
