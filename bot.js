@@ -2743,6 +2743,10 @@ async function transcribeAudioRemotely(filePath, callback) {
     }
     // Without this, Whisper guesses the language and turns garbled audio into Icelandic or Chinese.
     form.append('language', 'en');
+    // Ask for voice detection rather than relying on the server's default: on radio
+    // hiss without it, Whisper writes "you" or "Thank you". Servers that don't know
+    // the field ignore it.
+    form.append('vad_filter', 'true');
 
     const apiEndpoint = `${FASTER_WHISPER_SERVER_URL}/v1/audio/transcriptions`;
     const filenameForLog = path.basename(filePath);
