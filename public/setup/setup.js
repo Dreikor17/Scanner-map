@@ -544,7 +544,7 @@
         }
         c.appendChild(toggleField('ENABLE_AUTH', 'Require login to view the map', 'Recommended if exposed to the internet.'));
         if (String(get('ENABLE_AUTH')).toLowerCase() === 'true') {
-          c.appendChild(textField('WEBSERVER_PASSWORD', 'Admin password', 'Username is "admin".', { password: true }));
+          c.appendChild(textField('WEBSERVER_PASSWORD', 'Admin password', 'Username is "admin". At least 8 characters. The admin can change settings; add view-only accounts under Users.', { password: true }));
         }
       },
     },
@@ -1134,7 +1134,7 @@
     title: 'Users',
     render(c) {
       c.appendChild(el('h1', {}, 'Users'));
-      c.appendChild(el('p', { class: 'lead' }, 'Manage accounts that can log into the map (only relevant when authentication is enabled).'));
+      c.appendChild(el('p', { class: 'lead' }, 'Accounts you add here can view the map, the live feed and call audio, but cannot open Settings or change anything. Only "admin" can.'));
       if (String(get('ENABLE_AUTH')).toLowerCase() !== 'true') {
         c.appendChild(infoBox('Authentication is currently <b>disabled</b>. Enable it on the Network &amp; Auth tab to use user accounts.', 'warn'));
       }
@@ -1454,11 +1454,15 @@
     Object.keys(state).forEach((k) => { if (!k.startsWith('__')) payload[k] = state[k]; });
     $('#save-indicator').textContent = 'Saving…';
     try {
-      await api('/api/setup/save', { method: 'POST', body: JSON.stringify(payload) });
+      const r = await api('/api/setup/save', { method: 'POST', body: JSON.stringify(payload) });
+      if (r && r.ok === false) throw new Error(r.error || 'Save failed');
       $('#save-indicator').textContent = 'Saved';
       setTimeout(() => ($('#save-indicator').textContent = ''), 1500);
+      return true;
     } catch (e) {
       $('#save-indicator').textContent = 'Save failed';
+      toast(e.message || 'Save failed', 'err');
+      return false;
     }
   }
 
@@ -1557,7 +1561,7 @@
   }
 
   $('#btn-next').addEventListener('click', async () => {
-    await saveProgress();
+    if (!(await saveProgress())) return;
     if (SETTINGS_MODE) { toast('Settings saved. Some changes need a restart.', 'ok'); return; }
     if (current === steps.length - 1) { finish(); return; }
     current += 1;
@@ -1574,6 +1578,11 @@
     } catch (_) { /* no session / auth disabled */ }
     try {
       const status = await api('/api/setup/status');
+      if (SETTINGS_MODE && status && status.error) {
+        $('#step-container').innerHTML = '';
+        $('#step-container').appendChild(el('div', { class: 'step' }, '<h1>Settings</h1><p class="lead">Settings are for the <b>admin</b> account. Your account can view the map only.</p>'));
+        return;
+      }
       Object.assign(state, status.config || {});
       Object.entries(status.secretsSet || {}).forEach(([k, v]) => { state['__secretSet_' + k] = v; });
       state['__launcher'] = !!status.launcher;

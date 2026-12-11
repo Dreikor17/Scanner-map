@@ -1084,6 +1084,9 @@ function createAdminUser() {
       return;
     }
 
+    if (WEBSERVER_PASSWORD && (WEBSERVER_PASSWORD === 'changeme' || WEBSERVER_PASSWORD.length < 8)) {
+      logger.error('Login is on but the admin password is weak or the public default ("changeme"). Set a new one in Settings.');
+    }
     if (!WEBSERVER_PASSWORD) {
       logger.error('WEBSERVER_PASSWORD not set but authentication is enabled!');
       reject(new Error('WEBSERVER_PASSWORD required when ENABLE_AUTH=true'));
@@ -1099,8 +1102,23 @@ function createAdminUser() {
       }
 
       if (row) {
-        logger.info('Admin user already exists in database.');
-        resolve();
+        // The admin password lives in WEBSERVER_PASSWORD (Settings). Keep the
+        // stored account in step with it, and sign out the old sessions when
+        // it changes.
+        db.get('SELECT password_hash, salt FROM users WHERE id = ?', [row.id], (err2, cur) => {
+          if (err2 || !cur) { resolve(); return; }
+          const same = crypto.pbkdf2Sync(WEBSERVER_PASSWORD, cur.salt, 10000, 64, 'sha512').toString('hex') === cur.password_hash;
+          if (same) { logger.info('Admin user already exists in database.'); resolve(); return; }
+          const salt = crypto.randomBytes(16).toString('hex');
+          const hash = crypto.pbkdf2Sync(WEBSERVER_PASSWORD, salt, 10000, 64, 'sha512').toString('hex');
+          db.run('UPDATE users SET password_hash = ?, salt = ? WHERE id = ?', [hash, salt, row.id], (err3) => {
+            if (err3) { logger.error('Error updating admin password:', err3); resolve(); return; }
+            db.run('DELETE FROM sessions WHERE user_id = ?', [row.id], () => {
+              logger.info('Admin password changed in Settings: updated the admin account and signed out its sessions.');
+              resolve();
+            });
+          });
+        });
         return;
       }
 

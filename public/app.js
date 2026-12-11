@@ -987,7 +987,8 @@ function setupCallsAndUpdates() {
 
 // Initialize Socket.IO
 function initializeSocketIO() {
-    socket = io();
+    // With login on, the live feed checks the same session as the page.
+    socket = io({ auth: (cb) => cb({ token: currentSessionToken }) });
 
     socket.on('connect', () => console.log('Connected to Socket.IO server.'));
     socket.on('disconnect', () => console.log('Disconnected from Socket.IO server.'));
@@ -3715,6 +3716,9 @@ async function checkAdminStatus() {
     authEnabled = data.authEnabled;
     
     console.log(`[Auth] Admin status: ${isAdminUser}, Auth enabled: ${authEnabled}`);
+    // View-only accounts don't get the Settings menu.
+    const menu = document.querySelector('.user-management-dropdown');
+    if (menu) menu.style.display = authEnabled && !isAdminUser ? 'none' : '';
     
     // If admin status or auth status changed, update existing markers
     if (wasAdmin !== isAdminUser || wasAuthEnabled !== authEnabled) {

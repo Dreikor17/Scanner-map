@@ -66,11 +66,22 @@ applyBaseSecurity(app); // helmet + compression
 app.use(express.json()); // parse JSON bodies
 app.use('/api/', apiLimiter);
 
+// --- Login gate (only when ENABLE_AUTH=true) ---
+// Everything needs a login: the map and its API, the live feed, call audio
+// (ids are sequential, so open audio would let anyone download every call),
+// the address search and the Settings pages. Only the health check stays open,
+// for Docker. PROTECT_AUDIO=false lets anyone with a link play call audio.
+const audioIsPublic = String(process.env.PROTECT_AUDIO || '').toLowerCase() === 'false';
+app.use((req, res, next) => {
+  if (req.path === '/api/health') return next();
+  if (audioIsPublic && req.path.startsWith('/audio/')) return next();
+  return basicAuth(req, res, next);
+});
+
 // --- Setup wizard (also available after first run, e.g. to reconfigure) ---
-// Guard the config API once auth is enabled. requireAdmin is a no-op when
-// ENABLE_AUTH is false, so the first-run wizard and auth-less setups are
-// unaffected. The /settings HTML stays open (browser navigations can't send a
-// Bearer token); the page's own API calls carry the admin token.
+// Settings are admin-only once login is on: every other account can only view
+// the map. requireAdmin is a no-op when ENABLE_AUTH is false, so the first-run
+// wizard and auth-less setups are unaffected.
 app.use('/api/setup', (req, res, next) => requireAdmin(req, res, next));
 mountSetup(app, { getDb: () => db });
 app.use('/setup', express.static(path.join(__dirname, 'public', 'setup')));
@@ -224,6 +235,75 @@ function hashPassword(password, salt) {
   return crypto
     .pbkdf2Sync(password, salt, 10000, 64, 'sha512')
     .toString('hex');
+}
+
+// Promise wrappers for the auth code below.
+function dbGetP(sql, params = []) {
+  return new Promise((resolve, reject) => db.get(sql, params, (e, row) => (e ? reject(e) : resolve(row))));
+}
+function dbAllP(sql, params = []) {
+  return new Promise((resolve, reject) => db.all(sql, params, (e, rows) => (e ? reject(e) : resolve(rows))));
+}
+function dbRunP(sql, params = []) {
+  return new Promise((resolve, reject) => db.run(sql, params, (e) => (e ? reject(e) : resolve())));
+}
+
+// "Basic user:pass" -> { id, username } when it matches the users table, else
+// null. A verified header is remembered for a minute (by its hash) so the map's
+// many requests don't each pay for the password hash.
+const basicCache = new Map();
+async function verifyBasic(authHeader) {
+  const now = Date.now();
+  const key = crypto.createHash('sha256').update(String(authHeader)).digest('hex');
+  const hit = basicCache.get(key);
+  if (hit && hit.until > now) return hit.user;
+  const decoded = Buffer.from(String(authHeader).slice(6).trim(), 'base64').toString('utf8');
+  const i = decoded.indexOf(':');
+  if (i < 1) return null;
+  const username = decoded.slice(0, i);
+  const password = decoded.slice(i + 1);
+  const row = await dbGetP('SELECT id, username, password_hash, salt FROM users WHERE username = ?', [username]);
+  if (!row) return null;
+  const a = Buffer.from(hashPassword(password, row.salt), 'hex');
+  const b = Buffer.from(String(row.password_hash), 'hex');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  const user = { id: row.id, username: row.username };
+  if (basicCache.size > 500) basicCache.clear();
+  basicCache.set(key, { user, until: now + 60 * 1000 });
+  return user;
+}
+
+// One session per browser: reuse this user's live session from the same address
+// and browser instead of starting one on every request (which pushed the page's
+// own session token out after MAX_SESSIONS_PER_USER requests).
+const pendingSessions = new Map();
+async function sessionFor(user, req) {
+  const ip = req.ip || null;
+  const ua = req.get('user-agent') || null;
+  const existing = await dbGetP(
+    `SELECT * FROM sessions WHERE user_id = ? AND ip_address IS ? AND user_agent IS ?
+       AND expires_at > datetime('now') ORDER BY created_at DESC LIMIT 1`,
+    [user.id, ip, ua]
+  );
+  if (existing) {
+    db.run(`UPDATE sessions SET last_activity = CURRENT_TIMESTAMP
+            WHERE id = ? AND last_activity < datetime('now', '-60 seconds')`, [existing.id]);
+    return existing;
+  }
+  const key = `${user.id}|${ip}|${ua}`;
+  if (pendingSessions.has(key)) return pendingSessions.get(key);
+  const p = (async () => {
+    const live = await dbAllP(
+      `SELECT id FROM sessions WHERE user_id = ? AND expires_at > datetime('now') ORDER BY created_at ASC`,
+      [user.id]
+    );
+    for (let k = 0; k < live.length - MAX_SESSIONS + 1; k++) {
+      await dbRunP('DELETE FROM sessions WHERE id = ?', [live[k].id]);
+    }
+    return createSession(user.id, req);
+  })();
+  pendingSessions.set(key, p);
+  try { return await p; } finally { pendingSessions.delete(key); }
 }
 
 function generateSessionToken() {
@@ -425,7 +505,7 @@ const basicAuth = async (req, res, next) => {
   try {
     const authHeader = req.headers['authorization'];
     if (!authHeader) {
-      res.set('WWW-Authenticate', 'Basic realm="Protected Area"');
+      res.set('WWW-Authenticate', 'Basic realm="Scanner Map", charset="UTF-8"');
       return res.status(401).send('Authentication required.');
     }
 
@@ -460,90 +540,20 @@ const basicAuth = async (req, res, next) => {
       return next();
     }
 
-    // Check if it's Basic auth (username:password)
+    // Basic auth (the browser's login prompt): check the users table, then
+    // reuse this browser's session rather than creating one per request.
     if (authHeader.startsWith('Basic ')) {
-      const base64Credentials = authHeader.split(' ')[1];
-      if (!base64Credentials) {
-        res.set('WWW-Authenticate', 'Basic realm="Protected Area"');
-        return res.status(401).send('Invalid authentication format.');
+      const user = await verifyBasic(authHeader);
+      if (!user) {
+        res.set('WWW-Authenticate', 'Basic realm="Scanner Map", charset="UTF-8"');
+        return res.status(401).send('Invalid credentials.');
       }
-
-      const credentials = Buffer.from(base64Credentials, 'base64').toString('ascii');
-      const [username, password] = credentials.split(':');
-
-      // Check credentials against database
-      db.get(
-        'SELECT id, password_hash, salt FROM users WHERE username = ?',
-        [username],
-        async (err, user) => {
-          if (err) {
-            console.error('Database error during authentication:', err);
-            return res.status(500).send('Internal server error.');
-          }
-
-          if (!user) {
-            res.set('WWW-Authenticate', 'Basic realm="Protected Area"');
-            return res.status(401).send('Invalid credentials.');
-          }
-
-          const hashedPassword = hashPassword(password, user.salt);
-          if (hashedPassword === user.password_hash) {
-            // Get all active sessions for user, ordered by creation date
-            db.all(
-              `SELECT id, created_at, expires_at 
-               FROM sessions 
-               WHERE user_id = ? AND expires_at > datetime('now')
-               ORDER BY created_at ASC`,
-              [user.id],
-              async (err, sessions) => {
-                if (err) {
-                  return res.status(500).send('Internal server error.');
-                }
-
-                // If at session limit, remove oldest session
-                if (sessions.length >= MAX_SESSIONS) {
-                  db.run(
-                    'DELETE FROM sessions WHERE id = ?',
-                    [sessions[0].id],
-                    async (err) => {
-                      if (err) {
-                        console.error('Error removing oldest session:', err);
-                        return res.status(500).send('Internal server error.');
-                      }
-                      console.log(`Removed oldest session for user ${username}`);
-                      try {
-                        const session = await createSession(user.id, req);
-                        req.user = { id: user.id, username };
-                        req.session = session;
-                        next();
-                      } catch (err) {
-                        console.error('Error creating session:', err);
-                        return res.status(500).send('Internal server error.');
-                      }
-                    }
-                  );
-                } else {
-                  try {
-                    const session = await createSession(user.id, req);
-                    req.user = { id: user.id, username };
-                    req.session = session;
-                    next();
-                  } catch (err) {
-                    console.error('Error creating session:', err);
-                    return res.status(500).send('Internal server error.');
-                  }
-                }
-              }
-            );
-          } else {
-            res.set('WWW-Authenticate', 'Basic realm="Protected Area"');
-            return res.status(401).send('Invalid credentials.');
-          }
-        }
-      );
-    } else {
-      return res.status(401).send('Unsupported authentication method. Use Basic or Bearer.');
+      req.user = user;
+      req.session = await sessionFor(user, req);
+      return next();
     }
+    res.set('WWW-Authenticate', 'Basic realm="Scanner Map", charset="UTF-8"');
+    return res.status(401).send('Authentication required.');
   } catch (err) {
     console.error('Authentication error:', err);
     return res.status(500).send('Internal server error.');
@@ -574,10 +584,8 @@ const adminAuth = async (req, res, next) => {
 
   // Fall back to Basic admin:password (for scripts / curl).
   if (authHeader.startsWith('Basic ')) {
-    const base64Credentials = authHeader.split(' ')[1] || '';
-    const credentials = Buffer.from(base64Credentials, 'base64').toString('ascii');
-    const [username, password] = credentials.split(':');
-    if (username === 'admin' && password === WEBSERVER_PASSWORD) return next();
+    const user = await verifyBasic(authHeader).catch(() => null);
+    if (user && user.username === 'admin') return next();
     return res.status(401).send('Invalid admin credentials.');
   }
 
@@ -618,15 +626,8 @@ async function isAdminUser(authHeader) {
 
     // Check if it's Basic auth (username:password)
     if (authHeader.startsWith('Basic ')) {
-      const base64Credentials = authHeader.split(' ')[1];
-      if (!base64Credentials) {
-        return false;
-      }
-
-      const credentials = Buffer.from(base64Credentials, 'base64').toString('ascii');
-      const [username, password] = credentials.split(':');
-
-      return username === 'admin' && password === WEBSERVER_PASSWORD;
+      const user = await verifyBasic(authHeader);
+      return !!user && user.username === 'admin';
     }
 
     return false;
@@ -712,32 +713,10 @@ async function serveAudioFromDb(res, transcriptionId) {
     }
 }
 
-// Optional audio protection: when ENABLE_AUTH=true AND PROTECT_AUDIO=true,
-// require a valid session token (?token= or Authorization: Bearer) to fetch audio.
-// Default keeps audio public so share/playback links keep working.
-const protectAudio = authEnabled && String(process.env.PROTECT_AUDIO || '').toLowerCase() === 'true';
-async function audioAuthOk(req) {
-  if (!protectAudio) return true;
-  let token = req.query.token;
-  const h = req.headers['authorization'];
-  if (!token && h && h.startsWith('Bearer ')) token = h.slice(7);
-  if (!token) return false;
-  try {
-    const s = await validateSession(token);
-    return !!s;
-  } catch {
-    return false;
-  }
-}
-
 // Audio playback. Streams from the configured storage backend, with a
 // short-lived redirect for public-bucket/CDN URLs, and a SQLite-blob fallback.
 app.get('/audio/:id', async (req, res) => {
   const transcriptionId = req.params.id;
-
-  if (!(await audioAuthOk(req))) {
-    return res.status(401).send('Authentication required');
-  }
 
   try {
     const transcriptionRow = await new Promise((resolve, reject) => {
@@ -797,7 +776,7 @@ app.get('/api/health', (req, res) => {
 });
 
 // Apply authentication middleware to protected routes if auth is enabled
-app.use(basicAuth);
+// (Login is checked by the gate near the top of the file.)
 
 // Serve static files from the 'public' directory
 app.use(express.static(path.join(__dirname, 'public')));
@@ -892,10 +871,16 @@ app.post('/api/users', adminAuth, async (req, res) => {
     return res.status(400).json({ error: 'Authentication is disabled' });
   }
 
-  const { username, password } = req.body;
-
+  const username = String((req.body && req.body.username) || '').trim();
+  const password = String((req.body && req.body.password) || '');
   if (!username || !password) {
     return res.status(400).json({ error: 'Username and password required.' });
+  }
+  if (username.toLowerCase() === 'admin' || /[:\s]/.test(username) || username.length > 40) {
+    return res.status(400).json({ error: 'Pick a username without spaces or ":" (and not "admin").' });
+  }
+  if (password.length < 8) {
+    return res.status(400).json({ error: 'Passwords need at least 8 characters.' });
   }
 
   const salt = crypto.randomBytes(16).toString('hex');
@@ -962,7 +947,8 @@ app.delete('/api/users/:id', adminAuth, (req, res) => {
     return res.status(400).json({ error: 'Invalid user ID.' });
   }
 
-  db.run('DELETE FROM users WHERE id = ?', [userId], function(err) {
+  basicCache.clear();
+  db.run("DELETE FROM users WHERE id = ? AND username <> 'admin'", [userId], function(err) {
     if (err) {
       console.error('Error deleting user:', err);
       return res.status(500).json({ error: 'Internal server error.' });
@@ -1213,6 +1199,20 @@ app.get('/api/call/:id/details', (req, res) => {
 });
 
 // Socket.IO Setup
+// The live feed needs the same login as the page. The browser's first
+// (polling) request carries its login; the map also passes its session token.
+io.use(async (socket, next) => {
+  if (!authEnabled) return next();
+  try {
+    const h = socket.handshake.headers.authorization || '';
+    const token = (socket.handshake.auth && socket.handshake.auth.token) ||
+      (h.startsWith('Bearer ') ? h.slice(7) : null);
+    if (token && await validateSession(token)) return next();
+    if (h.startsWith('Basic ') && await verifyBasic(h)) return next();
+  } catch (_) { /* fall through */ }
+  next(new Error('Authentication required'));
+});
+
 io.on('connection', (socket) => {
   console.log(`Client connected: ${socket.id}`);
   socket.on('disconnect', () => {
@@ -1433,7 +1433,7 @@ server.listen(WEBSERVER_PORT, () => {
 });
 
 // Add correction logging endpoint
-app.post('/api/log/correction', (req, res) => {
+app.post('/api/log/correction', requireAdmin, (req, res) => {
   const { callId, originalAddress, newAddress } = req.body;
 
   if (!callId || !originalAddress || !newAddress) {
@@ -1474,7 +1474,7 @@ app.post('/api/log/correction', (req, res) => {
 });
 
 // NEW Endpoint for logging deletions
-app.post('/api/log/deletion', (req, res) => {
+app.post('/api/log/deletion', requireAdmin, (req, res) => {
   const { callId, category, transcription, location, address, action } = req.body;
 
   // Basic validation - check for essential fields

@@ -477,6 +477,14 @@ function mountSetup(app, deps = {}) {
       for (const k of SECRET_KEYS) {
         if (updates[k] === '' || updates[k] == null) delete updates[k];
       }
+      // Login can't be switched on with a blank, short or default admin password.
+      const merged = { ...stored, ...updates };
+      if (String(merged.ENABLE_AUTH).toLowerCase() === 'true') {
+        const pw = String(merged.WEBSERVER_PASSWORD || '');
+        if (pw.length < 8 || pw === 'changeme') {
+          return res.status(400).json({ ok: false, error: 'Set an admin password of at least 8 characters (not "changeme") before turning on login.' });
+        }
+      }
       // Auto-generate a session secret if missing.
       if (!stored.SESSION_SECRET && !updates.SESSION_SECRET) {
         updates.SESSION_SECRET = envFile.generateSecret();
