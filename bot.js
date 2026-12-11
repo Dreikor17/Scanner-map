@@ -2717,8 +2717,8 @@ async function transcribeAudioRemotely(filePath, callback) {
       form.append('model', WHISPER_MODEL);
       logger.info(`Requesting remote model: ${WHISPER_MODEL}`);
     }
-    // Add language parameter if needed
-    // form.append('language', 'en');
+    // Without this, Whisper guesses the language and turns garbled audio into Icelandic or Chinese.
+    form.append('language', 'en');
 
     const apiEndpoint = `${FASTER_WHISPER_SERVER_URL}/v1/audio/transcriptions`;
     const filenameForLog = path.basename(filePath);
