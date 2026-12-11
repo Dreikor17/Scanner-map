@@ -3751,12 +3751,10 @@ async function checkAdminStatus() {
     authEnabled = data.authEnabled;
     
     console.log(`[Auth] Admin status: ${isAdminUser}, Auth enabled: ${authEnabled}`);
-    // Only the admin gets the Settings menu. On a public map everyone else
-    // gets an "Admin sign-in" link instead (it opens Settings, which asks).
+    // Only the admin gets the Settings menu. On a public map there is no
+    // sign-in button: the admin goes to /admin, which asks for the login.
     const menu = document.querySelector('.user-management-dropdown');
     if (menu) menu.style.display = authEnabled && !isAdminUser ? 'none' : '';
-    const signIn = document.getElementById('admin-signin-link');
-    if (signIn) signIn.style.display = authEnabled && !isAdminUser && data.publicMap ? '' : 'none';
     // Anyone signed in can log out: the admin from the Settings menu, a
     // view-only account (on a login-required map) from its own button.
     const signedIn = authEnabled && (isAdminUser || !data.publicMap);

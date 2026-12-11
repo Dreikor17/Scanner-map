@@ -167,7 +167,7 @@ Setup always creates an **admin** account (password of at least 8 characters). O
 
 Then choose who can view the map, under **Settings → Network & Auth → Map access** (restart to apply):
 
-- **Public:** anyone with the link sees the map, the live feed and call audio. An **Admin sign-in** button opens Settings, which asks for the admin password.
+- **Public:** anyone with the link sees the map, the live feed and call audio. There is no sign-in button: the admin goes to `/admin` (for example `http://<this-host>:8080/admin`), enters the admin password, and lands on the map with the Settings menu.
 - **Login required:** everything except `/api/health` needs the admin or an account you add under **Settings → Users** (view only), call audio included. Set `PROTECT_AUDIO=false` to let anyone with a link play it.
 
 Uploads from SDRTrunk use their API key either way.

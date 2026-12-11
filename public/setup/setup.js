@@ -558,7 +558,7 @@
         c.appendChild(selectField('ENABLE_AUTH', 'Map access', [
           ['false', 'Public: anyone with the link can view the map'],
           ['true', 'Login required: the admin or a view-only account'],
-        ], 'Settings always need the admin login. Add view-only accounts under Users.'));
+        ], 'Settings always need the admin login. On a public map there is no sign-in button: go to <b>/admin</b> to sign in. Add view-only accounts under Users.'));
       },
       validate() {
         const pw = String(get('WEBSERVER_PASSWORD', ''));

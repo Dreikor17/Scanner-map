@@ -78,7 +78,8 @@ app.use('/api/', apiLimiter);
 // Only the health check stays open, for Docker. PROTECT_AUDIO=false lets anyone
 // with a link play call audio.
 const audioIsPublic = String(process.env.PROTECT_AUDIO || '').toLowerCase() === 'false';
-const ADMIN_PATHS = /^\/(settings|setup|api\/setup)(\/|$)/;
+// /admin is how the admin signs in on a public map (there is no button for it).
+const ADMIN_PATHS = /^\/(admin|settings|setup|api\/setup)(\/|$)/;
 
 // "Log out" leaves this cookie behind, because the browser keeps re-sending the
 // login it was given until it closes. While the cookie is there, that login is
@@ -124,6 +125,10 @@ app.get('/setup', (req, res) => res.sendFile(path.join(__dirname, 'public', 'set
 // --- Live Settings page (reuses the /api/setup/* endpoints) ---
 app.use('/settings', express.static(path.join(__dirname, 'public', 'settings')));
 app.get('/settings', (req, res) => res.sendFile(path.join(__dirname, 'public', 'settings', 'index.html')));
+// Sign in: the login gate has already asked for the admin login (ADMIN_PATHS), so
+// go to the map, which now shows the admin tools. The browser keeps the login for
+// the whole site because /admin sits at the top level.
+app.get('/admin', (req, res) => res.redirect('/'));
 
 // --- Map defaults (center/zoom) so auto-located setups recenter the map ---
 app.get('/api/config/map', (req, res) => {
@@ -629,7 +634,7 @@ const basicAuth = async (req, res, next) => {
 };
 
 // Public map: never ask for a login, but recognise one the browser already
-// sends (the admin after signing in at /settings), so the admin tools work.
+// sends (the admin after signing in at /admin), so the admin tools work.
 const optionalAuth = async (req, res, next) => {
   const authHeader = req.headers['authorization'] || '';
   if (accountsEnabled && authHeader.startsWith('Basic ')) {
