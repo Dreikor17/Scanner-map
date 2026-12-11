@@ -6,8 +6,6 @@ require('dotenv').config();
 const {
   BOT_PORT: PORT,  
   PUBLIC_DOMAIN,
-  MAPPED_TALK_GROUPS: mappedTalkGroupsString,
-  ENABLE_MAPPED_TALK_GROUPS = 'true',
   TIMEZONE,
   API_KEY_FILE,
   SUMMARY_LOOKBACK_HOURS,
@@ -48,12 +46,6 @@ const {
   MAX_SESSIONS_PER_USER = '5',
   GOOGLE_MAPS_API_KEY = null,
   LOCATIONIQ_API_KEY = null,
-  // --- AI summary scoping ---
-  ENABLE_SUMMARY_TALK_GROUPS = 'false',
-  SUMMARY_TALK_GROUPS: summaryTalkGroupsString,
-  // --- Transcription filtering (whitelist/blacklist for what gets transcribed) ---
-  TRANSCRIBE_MODE = 'all', // 'all' | 'whitelist' | 'blacklist'
-  TRANSCRIBE_TALK_GROUPS: transcribeTalkGroupsString,
   // --- NEW: Two-Tone Detection Env Vars ---
   ENABLE_TWO_TONE_MODE = 'false',
   TWO_TONE_TALK_GROUPS: twoToneTalkGroupsString,
@@ -150,27 +142,41 @@ const parsedLookbackHours = parseFloat(SUMMARY_LOOKBACK_HOURS);
 const LOOKBACK_HOURS = isNaN(parsedLookbackHours) ? 1 : parsedLookbackHours;
 const LOOKBACK_PERIOD = LOOKBACK_HOURS * 60 * 60 * 1000; // Convert hours to milliseconds
 
-// Parse the string into an array
-const MAPPED_TALK_GROUPS = mappedTalkGroupsString
-  ? mappedTalkGroupsString.split(',').map(id => id.trim())
-  : [];
-const IS_MAPPED_TALK_GROUPS_ENABLED = ENABLE_MAPPED_TALK_GROUPS.toLowerCase() === 'true';
-
-// AI summary scoping: optionally restrict the dispatch-summary channel to a set
-// of talkgroups. Entries may be plain ids or "system:id" pairs.
-const IS_SUMMARY_TALK_GROUPS_ENABLED = String(ENABLE_SUMMARY_TALK_GROUPS).toLowerCase() === 'true';
-const SUMMARY_TALK_GROUPS = summaryTalkGroupsString
-  ? summaryTalkGroupsString.split(',').map((id) => id.trim()).filter(Boolean)
-  : [];
-
+// Talkgroup lists. These are re-read whenever .env changes, so ticking
+// talkgroups in Settings takes effect without a restart. Entries may be plain
+// ids or "system:id" pairs.
+const splitList = (s) => (s ? String(s).split(',').map((x) => x.trim()).filter(Boolean) : []);
+let MAPPED_TALK_GROUPS = [];
+let IS_MAPPED_TALK_GROUPS_ENABLED = true;
+let IS_SUMMARY_TALK_GROUPS_ENABLED = false; // AI summary limited to some talkgroups?
+let SUMMARY_TALK_GROUPS = [];
 // Transcription filtering: TrunkRecorder sends every call (it can't pre-filter
 // like SDRTrunk), so allow a whitelist/blacklist of talkgroups to transcribe.
-const TRANSCRIBE_MODE_VALUE = ['all', 'whitelist', 'blacklist'].includes(String(TRANSCRIBE_MODE).toLowerCase())
-  ? String(TRANSCRIBE_MODE).toLowerCase()
-  : 'all';
-const TRANSCRIBE_TALK_GROUPS = transcribeTalkGroupsString
-  ? transcribeTalkGroupsString.split(',').map((id) => id.trim()).filter(Boolean)
-  : [];
+let TRANSCRIBE_MODE_VALUE = 'all';
+let TRANSCRIBE_TALK_GROUPS = [];
+
+function applyTalkGroupSettings(env) {
+  MAPPED_TALK_GROUPS = splitList(env.MAPPED_TALK_GROUPS);
+  IS_MAPPED_TALK_GROUPS_ENABLED = String(env.ENABLE_MAPPED_TALK_GROUPS ?? 'true').toLowerCase() === 'true';
+  IS_SUMMARY_TALK_GROUPS_ENABLED = String(env.ENABLE_SUMMARY_TALK_GROUPS).toLowerCase() === 'true';
+  SUMMARY_TALK_GROUPS = splitList(env.SUMMARY_TALK_GROUPS);
+  const mode = String(env.TRANSCRIBE_MODE || 'all').toLowerCase();
+  TRANSCRIBE_MODE_VALUE = ['all', 'whitelist', 'blacklist'].includes(mode) ? mode : 'all';
+  TRANSCRIBE_TALK_GROUPS = splitList(env.TRANSCRIBE_TALK_GROUPS);
+}
+applyTalkGroupSettings(process.env);
+
+const ENV_FILE_PATH = path.join(process.cwd(), '.env');
+fs.watchFile(ENV_FILE_PATH, { interval: 3000 }, (curr, prev) => {
+  if (curr.mtimeMs === prev.mtimeMs || !curr.mtimeMs) return;
+  try {
+    const parsed = require('dotenv').parse(fs.readFileSync(ENV_FILE_PATH));
+    applyTalkGroupSettings({ ...process.env, ...parsed });
+    logger.info(`Reloaded talkgroup settings from .env (${MAPPED_TALK_GROUPS.length || 'all'} mapped)`);
+  } catch (e) {
+    logger.warn(`Could not reload talkgroup settings from .env: ${e.message}`);
+  }
+});
 
 // Decide whether a given call should be transcribed at all.
 function shouldTranscribe(talkGroupID, systemName) {
@@ -274,10 +280,12 @@ function shouldCheckForAddress(talkGroupID, transcriptionId, systemName) {
   // Check 1: Traditional mapped talk groups (if enabled). Entries may be a plain
   // id (matches that id on any system) or a system-scoped "system:id" pair, so
   // overlapping ids across systems can be mapped independently.
+  // An empty list means "every talkgroup", so a fresh install maps calls
+  // before anyone has picked talkgroups.
   if (IS_MAPPED_TALK_GROUPS_ENABLED) {
     const sysKey = normalizeSystemLabel(systemName);
     const scoped = sysKey ? `${sysKey}:${talkGroupID}` : null;
-    if (MAPPED_TALK_GROUPS.includes(String(talkGroupID)) || (scoped && MAPPED_TALK_GROUPS.includes(scoped))) {
+    if (!MAPPED_TALK_GROUPS.length || MAPPED_TALK_GROUPS.includes(String(talkGroupID)) || (scoped && MAPPED_TALK_GROUPS.includes(scoped))) {
       shouldCheck = true;
       logger.info(`Address check: Talk group ${talkGroupID}${sysKey ? ` (system ${sysKey})` : ''} is in mapped talk groups`);
     }
@@ -1466,6 +1474,7 @@ app.post('/api/call-upload', (req, res) => {
               talkerAlias: fields.talkerAlias, // Add talkerAlias field from SDRTrunk
               frequency: fields.frequency,
               talkGroupGroup: fields.talkgroupGroup,
+              talkGroupTag: fields.talkgroupTag,
               isTrunkRecorder: false
             });
             
@@ -1791,6 +1800,7 @@ app.post('/api/call-upload', (req, res) => {
               talkerAlias: fields.talkerAlias, // <-- OTA alias from Trunk Recorder
               frequency: fields.frequency,
               talkGroupGroup: fields.talkgroupGroup,
+              talkGroupTag: fields.talkgroupTag,
               // Detect TrunkRecorder more reliably: check for TrunkRecorder-specific fields
               isTrunkRecorder: inferredSourceSystem === 'TrunkRecorder' || 
                                (fields.srcList && fields.srcList.trim() !== '' && fields.srcList.trim() !== '[]') ||
@@ -2945,7 +2955,41 @@ function normalizeSystemLabel(s) {
   return String(s || '').trim().toLowerCase();
 }
 
+// Talkgroups add themselves: SDRTrunk / TrunkRecorder / rdio-scanner send the
+// talkgroup's name (and tag/group) with every call, so a RadioReference CSV
+// import is optional. A talkgroup already in the table (imported or learned,
+// for this system or system-less) is left alone. Each talkgroup is checked at
+// most every 10 minutes, so one cleared in Settings comes back on its own.
+const learnedTalkGroups = new Map(); // "system:id" -> last checked (ms)
+const LEARN_RECHECK_MS = 10 * 60 * 1000;
+
+function learnTalkGroup({ talkGroupID, systemName, talkGroupName, talkGroupTag, talkGroupGroup }) {
+  const id = String(talkGroupID || '').trim();
+  if (!/^\d+$/.test(id)) return;
+  const sys = normalizeSystemLabel(systemName);
+  const key = `${sys}:${id}`;
+  const now = Date.now();
+  if (now - (learnedTalkGroups.get(key) || 0) < LEARN_RECHECK_MS) return;
+  learnedTalkGroups.set(key, now);
+  const clean = (v) => (v == null ? null : String(v).trim() || null);
+  db.run(
+    `INSERT INTO talk_groups (id, system, alpha_tag, description, tag)
+     SELECT ?, ?, ?, ?, ?
+     WHERE NOT EXISTS (SELECT 1 FROM talk_groups WHERE id = ? AND (system = ? OR system = ''))`,
+    [id, sys, clean(talkGroupName), clean(talkGroupGroup), clean(talkGroupTag), id, sys],
+    function onLearn(err) {
+      if (err) {
+        learnedTalkGroups.delete(key);
+        logger.warn(`Could not save talkgroup ${id}${sys ? ` (${sys})` : ''}: ${err.message}`);
+      } else if (this.changes) {
+        logger.info(`New talkgroup: ${id}${sys ? ` on ${sys}` : ''} "${clean(talkGroupName) || ''}"`);
+      }
+    }
+  );
+}
+
 function handleNewAudio(audioData) {
+  learnTalkGroup(audioData);
   const {
     filename, // The custom generated filename (e.g., with timestamp)
     path: tempPath, // The temporary path where the file was saved (KEEP AS CONST)

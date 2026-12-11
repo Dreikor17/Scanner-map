@@ -549,20 +549,22 @@
       title: 'Talkgroups',
       render(c) {
         c.appendChild(el('h1', {}, 'Talkgroups'));
-        c.appendChild(el('p', { class: 'lead' }, 'Import your RadioReference talkgroup CSV(s), then tick which talkgroups should be plotted on the map.'));
+        c.appendChild(el('p', { class: 'lead' }, 'Talkgroups add themselves: SDRTrunk, TrunkRecorder and rdio-scanner send each talkgroup\'s name with every call, ' +
+          'so they show up here as calls arrive. Tick the ones whose calls should go on the map.'));
         c.appendChild(infoBox(
-          '<b>Checking a talkgroup = it gets mapped.</b> Only checked talkgroups have their calls geocoded and plotted. ' +
-          'Leave a talkgroup unchecked to still receive/transcribe it without putting it on the map. ' +
-          'You can import <b>multiple CSV files</b> (e.g. several counties) — they merge together.'));
+          '<b>Ticked = mapped.</b> Calls on ticked talkgroups are searched for addresses and plotted; unticked ones are still received and transcribed. ' +
+          '<b>With nothing ticked, every talkgroup is mapped</b>, which is fine for a first run but plots noise on a busy system. ' +
+          'Changes take effect a few seconds after you save; no restart needed. ' +
+          'Importing a RadioReference CSV is optional: it fills in names and counties before the first calls arrive.'));
         c.appendChild(infoBox(
           '💡 <b>Recommended: only check dispatch talkgroups.</b> Dispatch channels are where street addresses are announced, ' +
           'so they\'re what actually produces map plots. Mapping tactical/ops/event channels mostly adds noise and extra AI work ' +
           'for little benefit. Use the <b>“Check dispatch only”</b> button below to auto-select them.', 'warn'));
         c.appendChild(infoBox(
           '📡 <b>Monitoring multiple systems?</b> Talkgroup IDs are only unique <i>within</i> a radio system — two systems can both ' +
-          'use ID 101 for completely different channels. Set the <b>System name</b> below to match exactly what your radio source sends ' +
-          '(SDRTrunk system name / TrunkRecorder <code>shortName</code> / rdio-scanner system label), then import that system\'s CSV(s). ' +
-          'Repeat per system. Leave it blank only if you run a single system.'));
+          'use ID 101 for completely different channels. Talkgroups that add themselves already carry the system name your radio software sends. ' +
+          'For a CSV import, type that same name below (SDRTrunk system name / TrunkRecorder <code>shortName</code> / rdio-scanner system label). ' +
+          'Leave it blank only if you run a single system.'));
 
         // System name for this import batch
         const sysField = el('div', { class: 'field' });
@@ -574,7 +576,7 @@
 
         // Upload
         const f = el('div', { class: 'field' });
-        f.appendChild(el('label', {}, 'Import RadioReference CSV file(s)'));
+        f.appendChild(el('label', {}, 'Import RadioReference CSV file(s) (optional)'));
         const fileInput = el('input', { type: 'file', accept: '.csv', multiple: 'multiple' });
         f.appendChild(fileInput);
         f.appendChild(el('div', { class: 'hint' }, 'Columns: DEC, HEX, Alpha Tag, Mode, Description, Tag, County. Select multiple files at once if needed. They\'ll be imported under the System name above.'));
@@ -607,8 +609,9 @@
         const dispatchBtn = el('button', { class: 'btn btn-sm btn-primary', type: 'button' }, '✓ Check dispatch only');
         const selAllBtn = el('button', { class: 'btn btn-sm', type: 'button' }, 'Check all shown');
         const clearSelBtn = el('button', { class: 'btn btn-sm', type: 'button' }, 'Uncheck all');
-        const clearDbBtn = el('button', { class: 'btn btn-sm btn-danger', type: 'button' }, 'Delete all imported');
-        bulk.appendChild(dispatchBtn); bulk.appendChild(selAllBtn); bulk.appendChild(clearSelBtn); bulk.appendChild(clearDbBtn); bulk.appendChild(selCount);
+        const refreshBtn = el('button', { class: 'btn btn-sm', type: 'button' }, '↻ Refresh');
+        const clearDbBtn = el('button', { class: 'btn btn-sm btn-danger', type: 'button' }, 'Clear list');
+        bulk.appendChild(dispatchBtn); bulk.appendChild(selAllBtn); bulk.appendChild(clearSelBtn); bulk.appendChild(refreshBtn); bulk.appendChild(clearDbBtn); bulk.appendChild(selCount);
         c.appendChild(bulk);
 
         const tableWrap = el('div', { class: 'tg-table-wrap', style: 'display:none' });
@@ -618,7 +621,9 @@
         const updateSelState = () => {
           set('MAPPED_TALK_GROUPS', Array.from(selected).join(','));
           set('ENABLE_MAPPED_TALK_GROUPS', 'true');
-          selCount.textContent = `${selected.size} talkgroup(s) selected for mapping`;
+          selCount.textContent = selected.size
+            ? `${selected.size} talkgroup(s) selected for mapping`
+            : 'Nothing ticked: every talkgroup is mapped';
         };
         updateSelState();
 
@@ -630,10 +635,17 @@
         let currentRows = [];
         const renderTable = (rows) => {
           currentRows = rows;
-          if (!rows.length) { tableWrap.style.display = 'none'; return; }
           tableWrap.style.display = 'block';
+          if (!rows.length) {
+            const filtered = searchInput.value.trim() || systemSel.value || countySel.value;
+            tableWrap.innerHTML = '';
+            tableWrap.appendChild(el('p', { class: 'hint', style: 'padding:12px' }, filtered
+              ? 'No talkgroups match this filter.'
+              : 'No talkgroups yet. Point your radio software at Scanner Map and they will appear here as calls arrive (press Refresh).'));
+            return;
+          }
           const table = el('table');
-          table.innerHTML = '<thead><tr><th>Map?</th><th>System</th><th>ID</th><th>Alpha Tag</th><th>Description</th><th>County</th></tr></thead>';
+          table.innerHTML = '<thead><tr><th>Map?</th><th>System</th><th>ID</th><th>Alpha Tag</th><th>Description</th><th>Tag</th><th>County</th></tr></thead>';
           const tbody = el('tbody');
           rows.forEach((r) => {
             const id = String(r.id);
@@ -643,7 +655,7 @@
             cb.checked = selected.has(key);
             cb.addEventListener('change', () => { cb.checked ? selected.add(key) : selected.delete(key); updateSelState(); });
             const td0 = el('td'); td0.appendChild(cb); tr.appendChild(td0);
-            [r.system || '—', id, r.alpha_tag || '', r.description || '', r.county || ''].forEach((v) => tr.appendChild(el('td', {}, String(v).replace(/</g, '&lt;'))));
+            [r.system || '—', id, r.alpha_tag || '', r.description || '', r.tag || '', r.county || ''].forEach((v) => tr.appendChild(el('td', {}, String(v).replace(/</g, '&lt;'))));
             tbody.appendChild(tr);
           });
           table.appendChild(tbody);
@@ -674,7 +686,7 @@
           systemSel.value = cur;
           // Overview line under the upload control
           if (systems.length) {
-            sysOverview.innerHTML = 'Imported systems: ' + systems.map((s) => `<b>${(s.system || '(single)').replace(/</g, '&lt;')}</b> (${s.count})`).join(' · ');
+            sysOverview.innerHTML = 'Systems: ' + systems.map((s) => `<b>${(s.system || '(single)').replace(/</g, '&lt;')}</b> (${s.count})`).join(' · ');
           } else {
             sysOverview.textContent = '';
           }
@@ -685,6 +697,7 @@
         systemSel.addEventListener('change', load);
         countySel.addEventListener('change', load);
         sortSel.addEventListener('change', load);
+        refreshBtn.addEventListener('click', () => { loadSystems(); loadCounties(); load(); });
         dispatchBtn.addEventListener('click', async () => {
           dispatchBtn.disabled = true;
           const prev = dispatchBtn.textContent;
@@ -718,11 +731,11 @@
           // Clear just the filtered system if one is selected, otherwise everything.
           const sys = systemSel.value;
           const msg = sys
-            ? `Delete imported talkgroups for system "${sys}"? This cannot be undone.`
-            : 'Delete ALL imported talkgroups (every system)? This cannot be undone.';
+            ? `Clear the talkgroup list for system "${sys}"? Talkgroups that are still active add themselves back as calls arrive; CSV-only entries are gone.`
+            : 'Clear the whole talkgroup list (every system)? Talkgroups that are still active add themselves back as calls arrive; CSV-only entries are gone.';
           if (!confirm(msg)) return;
           await api('/api/setup/talkgroups/clear', { method: 'POST', body: JSON.stringify({ system: sys || '__all__' }), headers: { 'Content-Type': 'application/json' } });
-          selected.clear(); updateSelState(); loadSystems(); loadCounties(); load();
+          loadSystems(); loadCounties(); load(); // ticks are kept: talkgroups that come back stay mapped
           toast(sys ? `Cleared system "${sys}"` : 'All talkgroups cleared', 'ok');
         });
 
