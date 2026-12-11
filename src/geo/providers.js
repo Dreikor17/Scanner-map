@@ -182,7 +182,14 @@ function classifyAddress(address) {
 // ---------------------------------------------------------------------------
 // US Census Geocoder (free, no key, US house-number addresses)
 // ---------------------------------------------------------------------------
+// Census returns every match it finds ("5140 County Hwy M, ST" can be on
+// four different County Hwy Ms). censusAddress gives the best one;
+// censusAddressAll all of them.
 async function censusAddress(address) {
+  return (await censusAddressAll(address))[0] || null;
+}
+
+async function censusAddressAll(address) {
   const params = new URLSearchParams({
     address,
     benchmark: 'Public_AR_Current',
@@ -191,8 +198,11 @@ async function censusAddress(address) {
     format: 'json',
   });
   const j = await getJson(`${CENSUS}/geographies/onelineaddress?${params}`);
-  const m = j && j.result && j.result.addressMatches && j.result.addressMatches[0];
-  if (!m) return null;
+  const matches = (j && j.result && j.result.addressMatches) || [];
+  return matches.filter((m) => m && m.coordinates).map(censusMatch);
+}
+
+function censusMatch(m) {
   const g = m.geographies || {};
   const c = m.addressComponents || {};
   return {
@@ -303,19 +313,55 @@ const DIRECTIONS = {
 };
 const DIR_WORDS = new Set([...Object.keys(DIRECTIONS), ...Object.values(DIRECTIONS)]);
 
+// Numbered or lettered routes. "County Hwy M", "County Road M", "Co Rd M",
+// "CTH M", "County M" and "Highway M" are all route M; "US Hwy 12", "State
+// Hwy 12" and "Hwy 12" are all route 12.
+const ROUTE_PREFIXES = new Set(['county', 'cty', 'co', 'state', 'us', 'usa']);
+const ROUTE_WORDS = new Set(['highway', 'hwy', 'road', 'rd', 'route', 'rte', 'trunk']);
+const ROUTE_ABBRS = new Set(['cth', 'ctyh', 'sth', 'ush', 'cr', 'sr']);
+
+/**
+ * The route's number or letters ("m", "12", "pd"), or '' for an ordinary
+ * street. A letter can be a direction letter too ("County Hwy N").
+ */
+function routeOf(words) {
+  if (words.length < 2) return '';
+  const des = words[words.length - 1];
+  if (!/^([a-z]{1,3}|\d{1,4}[a-z]?)$/.test(des)) return '';
+  if (ROUTE_WORDS.has(des) || ROUTE_PREFIXES.has(des)) return '';
+  const head = words.slice(0, -1);
+  if (head.length === 1) {
+    // "Highway Dr" and "Highway N" are ordinary streets; "Highway 12" isn't.
+    if (SUFFIX_LOOKUP[des] || (DIR_WORDS.has(des) && !ROUTE_ABBRS.has(head[0]))) return '';
+    const w = head[0];
+    return ROUTE_ABBRS.has(w) || ROUTE_WORDS.has(w) || (ROUTE_PREFIXES.has(w) && w !== 'co') ? des : '';
+  }
+  if (!ROUTE_WORDS.has(head[head.length - 1])) return '';
+  return head.slice(0, -1).every((w) => ROUTE_PREFIXES.has(w)) ? des : '';
+}
+
 /**
  * A street reduced for comparing: "4141 N Maple Dr" -> { name: 'maple',
- * suffix: 'drive' }. Drops the house number and directions; the suffix is ''
- * when there is none we know.
+ * suffix: 'drive', route: '' }. Drops the house number and directions; the
+ * suffix is '' when there is none we know. A route ("County Hwy M") gets
+ * route 'm' and compares by that alone.
  */
 function streetKey(street) {
   const words = String(street || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(Boolean);
   if (words.length && /^\d+[a-z]?$/.test(words[0])) words.shift();
+  const bare = words.slice();
+  while (bare.length > 1 && DIR_WORDS.has(bare[0])) bare.shift();
+  let route = routeOf(bare); // "County Hwy N"
+  while (!route && bare.length > 1 && DIR_WORDS.has(bare[bare.length - 1])) {
+    bare.pop(); // "Hwy 12 W"
+    route = routeOf(bare);
+  }
+  if (route) return { name: `route${route}`, suffix: '', route };
   let suffix = '';
   if (words.length > 1 && SUFFIX_LOOKUP[words[words.length - 1]]) suffix = SUFFIX_LOOKUP[words.pop()];
   while (words.length > 1 && DIR_WORDS.has(words[0])) words.shift();
   while (words.length > 1 && DIR_WORDS.has(words[words.length - 1])) words.pop();
-  return { name: words.join(''), suffix };
+  return { name: words.join(''), suffix, route: '' };
 }
 
 function escapeRe(s) {
@@ -526,6 +572,7 @@ module.exports = {
   streetKey,
   streetNameRegex,
   censusAddress,
+  censusAddressAll,
   censusAreaAt,
   nominatimSearch,
   nominatimReverse,

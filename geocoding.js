@@ -724,10 +724,16 @@ async function geocodeAddressFree(address, { transcript } = {}) {
     const inTown = !!town && resultInTown(hit, town);
     if (hit.street) { // Census says which street it matched
       const got = geo.streetKey(hit.street);
-      if (asked.suffix && got.suffix && asked.suffix !== got.suffix) return false;
+      // A route must be the same route ("Hwy M" is not "Hwy G"); a street,
+      // the same street type.
+      if (asked.route || got.route) {
+        if (asked.route !== got.route) return false;
+      } else if (asked.suffix && got.suffix && asked.suffix !== got.suffix) return false;
       if (inTown) return true;
       return !townIsNamed && !!asked.name && asked.name === got.name;
     }
+    // OpenStreetMap: a route address must land on that route.
+    if (asked.route && hit.road && geo.streetKey(hit.road).route !== asked.route) return false;
     return inTown || !townIsNamed;
   };
   const tryLookup = async (what, fn) => {
@@ -743,6 +749,16 @@ async function geocodeAddressFree(address, { transcript } = {}) {
     for (const q of town ? [address, statewide] : [address]) {
       const hit = await tryLookup('Census', () => geo.censusAddress(q));
       if (hit && fits(hit) && inCoverage(hit)) return applyAreaFilters(hit);
+    }
+    // A house number on a route (county or state highway). Unless the call
+    // names the town, OpenStreetMap's stretch of the route would be a guess.
+    if (asked.route) {
+      const hit = await houseOnRoute(street, town, fits, tryLookup);
+      if (hit) return applyAreaFilters(hit);
+      if (!townIsNamed) {
+        logger.warn(`[Geocoding] "${street}": no single match along that route; not plotting a guess.`);
+        return null;
+      }
     }
   } else if (kind === 'intersection') {
     const hit = await tryLookup('intersection', () => geo.intersection(address, process.env));
@@ -781,6 +797,25 @@ async function geocodeAddressFree(address, { transcript } = {}) {
   }
   logger.warn(`[Geocoding] No match in the coverage area for "${address}"`);
   return null;
+}
+
+/**
+ * A house number on a route ("5140 County Hwy M") with no match in the
+ * call's town. One route name is used all over the state, so take every
+ * statewide Census match on the same route in the coverage area, and keep it
+ * only if there is one (or one in the call's town).
+ */
+async function houseOnRoute(street, town, fits, tryLookup) {
+  const all = await tryLookup('Census', () => geo.censusAddressAll(`${street}, ${GEOCODING_STATE}`));
+  const hits = [];
+  for (const hit of all || []) {
+    if (fits(hit) && inCoverage(hit) && !hits.some((h) => h.formatted_address === hit.formatted_address)) hits.push(hit);
+  }
+  if (town) {
+    const inTown = hits.filter((h) => resultInTown(h, town));
+    if (inTown.length === 1) return inTown[0];
+  }
+  return hits.length === 1 ? hits[0] : null;
 }
 
 /** True when OpenStreetMap has a street of this name in more than one town of the area. */
