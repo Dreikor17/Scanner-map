@@ -15,7 +15,7 @@ const {
   GEOCODING_STATE,
   GEOCODING_COUNTRY,
   GEOCODING_TARGET_COUNTIES,
-  GEOCODING_CITY, // Still used as a fallback town name in LLM prompt
+  GEOCODING_CITY, // The main town: one of the known towns, never a default for an address
   TIMEZONE,
   // --- NEW: AI Provider Env Vars ---
   AI_PROVIDER,
@@ -154,6 +154,9 @@ function normalizeCounty(name) {
 function normalizePlace(name) {
   return String(name || '')
     .toLowerCase()
+    // "Village of Oak Grove" and "Riverton (City)" are the same towns as
+    // "Oak Grove" and "Riverton".
+    .replace(/\b(city|town|township|village)\s+of\b/g, '')
     .replace(/\b(city|town|township|village)\b/g, '')
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
@@ -170,6 +173,45 @@ function isTargetCity(city) {
   if (!TARGET_CITY_SET.size) return true; // empty list -> allow all (county still gates)
   if (!city) return false;
   return TARGET_CITY_SET.has(normalizePlace(city));
+}
+
+// Town names compared without spaces, so "Lake View" and "Lakeview" agree.
+const placeKey = (name) => normalizePlace(name).replace(/\s+/g, '');
+
+// The towns we know of, longest first so "Oak Grove" is found before a
+// shorter name inside it.
+const KNOWN_TOWNS = [...new Set([GEOCODING_CITY, ...TARGET_CITIES].filter(Boolean))]
+  .sort((a, b) => b.length - a.length);
+
+/**
+ * The known town a piece of text names, if any: a talkgroup's area
+ * ("Riverton", "Riverton (City) ISSI") or name ("Riverton Police 1").
+ * "Elm County ..." names a county, not a Town of Elm.
+ */
+function townNamedIn(text) {
+  let s = ` ${normalizePlace(text)} `;
+  for (const c of TARGET_COUNTIES) {
+    const n = normalizeCounty(c);
+    if (n) s = s.split(` ${n} county `).join(' ');
+  }
+  s = s.replace(/ [a-z]+ (county|parish|borough) /g, ' ');
+  for (const town of KNOWN_TOWNS) {
+    const n = normalizePlace(town);
+    if (n && s.includes(` ${n} `)) return town;
+  }
+  return null;
+}
+
+/** True when the transcript itself says the town (not just the channel). */
+function townSaidIn(town, transcript) {
+  const t = placeKey(town);
+  return !!t && placeKey(transcript).includes(t);
+}
+
+/** True when a lookup result lies in the town (any name the spot goes by). */
+function resultInTown(hit, town) {
+  const t = placeKey(town);
+  return !!t && (hit.towns || [hit.city]).some((name) => placeKey(name) === t);
 }
 
 /**
@@ -197,7 +239,7 @@ function loadTalkGroups(db) {
   }
 
   return new Promise((resolve) => {
-    db.all('SELECT id, system, alpha_tag, county FROM talk_groups', (err, rows) => {
+    db.all('SELECT id, system, alpha_tag, description, county FROM talk_groups', (err, rows) => {
       if (err) {
         logger.warn(`Could not load talk_groups from DB: ${err.message}. Using env vars only.`);
         return resolve(TALK_GROUP_META);
@@ -208,6 +250,9 @@ function loadTalkGroups(db) {
         const meta = {
           town: (TALK_GROUPS[id] || row.alpha_tag || '').trim(),
           county: (row.county || '').trim() || null,
+          // The town this channel serves, when its area or name says one
+          // ("Riverton PD 1"); county-wide channels have none.
+          channelTown: townNamedIn(row.county) || townNamedIn(row.description),
         };
         // Store under a system-scoped key so overlapping ids across systems keep
         // their own county hint, plus a plain-id key as a best-effort fallback
@@ -448,12 +493,19 @@ Respond with exactly one word: YES or NO.`;
 /**
  * Uses local LLM to extract and complete addresses from the full transcript. (remains the same)
  * @param {string} transcript - The full transcript text.
- * @param {string} town - The town associated with the transcript.
+ * @param {string|null} town - The town the channel serves; null for a county-wide channel.
  * @returns {Promise<string|null>} - The extracted and completed address or null if not found.
  */
 async function extractAddressWithLLM(transcript, town) {
   try {
     const countiesString = TARGET_COUNTIES.join(', ');
+    // What goes after the street when the transcript names no town: the
+    // channel's town, or just the state. Never a guess: a wrong town sends the
+    // lookup to a look-alike street there ("Maple Dr" -> "Maple Rd").
+    const fill = town ? `, ${town}, ${GEOCODING_STATE}` : `, ${GEOCODING_STATE}`;
+    const townRule = town
+      ? `- If the transcript names no town, this channel serves ${town}: end with "${fill}".`
+      : `- If the transcript names no town, do NOT guess one: end with the state only ("123 Main St${fill}").`;
     const commonPrompt = `You extract the incident LOCATION from a first-responder dispatch transcript.
 The transcript mixes radio codes, unit numbers, call types, and chatter together with the address — ignore the codes and find the location of the incident.
 
@@ -466,26 +518,28 @@ Rules:
 - "Cross street X", "cross of X", or a second street listed after the main one is just a nearby reference — IGNORE it and keep only the street that has the house number.
 - Use the "&" intersection format ONLY when there is NO house number and the location is genuinely described as the corner of two streets.
 - Never invent a street that is not spoken in the transcript. Every street/place word in your answer MUST appear in the transcript.
-- Only add ", ${GEOCODING_CITY}, ${GEOCODING_STATE}" to complete an address that has a street but no city. Never output the city/state alone.
+- After the street, add the town the incident is in when the transcript names one, also inside an agency or unit name ("Village of X", "X Medic 52" and "X Engine 1" all mean the town X): "123 Main St, X, ${GEOCODING_STATE}".
+${townRule}
+- Never output a town and state alone.
 - Coverage counties: ${countiesString}.
-${TARGET_CITIES.length ? `- Known cities/towns: ${TARGET_CITIES.join(', ')}. Prefer a city actually named in the transcript; otherwise pick the most likely one from this list.` : ''}
+${TARGET_CITIES.length ? `- Towns in the coverage area (use these spellings): ${TARGET_CITIES.join(', ')}.` : ''}
 
 Examples that are NOT locations (respond: No address found):
 - "I made time for 723. 622." (timing/ETA numbers, no street)
 - "Copy that, unit 5 responding, 10-4 received"
 - "Reference 7-9-0-8" (digits alone, no street name follows)
-- "723" or "723, ${GEOCODING_CITY}" (number without a street or place name)
+- "723" or "723${fill}" (number without a street or place name)
 
 Formatting:
-- Full address: 123 Main St, ${GEOCODING_CITY}, ${GEOCODING_STATE}
-- Block ("300 block of Maple Dr") -> 300 Maple Dr, ${GEOCODING_CITY}, ${GEOCODING_STATE}
-- Intersection (no house number only): use "&" between the two streets -> Main St & Oak Ave, ${GEOCODING_CITY}, ${GEOCODING_STATE}
-- Address WITH a house number plus a cross street -> keep only the numbered street. ("71003 Luttrell Lane, cross street Westchester Drive" -> 71003 Luttrell Lane, ${GEOCODING_CITY}, ${GEOCODING_STATE})
+- Full address: 123 Main St${fill}
+- Block ("300 block of Maple Dr") -> 300 Maple Dr${fill}
+- Intersection (no house number only): use "&" between the two streets -> Main St & Oak Ave${fill}
+- Address WITH a house number plus a cross street -> keep only the numbered street. ("71003 Luttrell Lane, cross street Westchester Drive" -> 71003 Luttrell Lane${fill})
 
-Respond with ONLY the location on one line (for example: 7908 Cindy Lane, ${GEOCODING_CITY}, ${GEOCODING_STATE}), or exactly: No address found
+Respond with ONLY the location on one line (for example: 7908 Cindy Lane${fill}), or exactly: No address found
 Do not wrap the answer in quotes and do not add any commentary.
 
-Transcript (from ${town}):
+Transcript (${town ? `from a ${town} dispatch channel` : 'from a county-wide dispatch channel'}):
 "${transcript}"`;
 
     // Add AbortController for timeout
@@ -585,10 +639,13 @@ Transcript (from ${town}):
 
     // --- ADDED: Check for overly generic LLM response ---
     const trimmedLlmOutput = extractedAddress.trim();
-    const genericCityStatePattern = new RegExp(`^${escapeRegExp(GEOCODING_CITY)},\\s*${escapeRegExp(GEOCODING_STATE)}$`, 'i');
-    const justCityPattern = new RegExp(`^${escapeRegExp(GEOCODING_CITY)}$`, 'i');
+    // A town (any known one) or the state on its own is not a location.
+    const firstPart = trimmedLlmOutput.split(',')[0].trim();
+    const isJustTownOrState = !firstPart
+      || placeKey(firstPart) === placeKey(GEOCODING_STATE)
+      || KNOWN_TOWNS.some((t) => placeKey(t) === placeKey(firstPart));
 
-    if (genericCityStatePattern.test(trimmedLlmOutput) || justCityPattern.test(trimmedLlmOutput)) {
+    if (isJustTownOrState) {
       logger.info(`LLM returned a generic city/state or just city: "${trimmedLlmOutput}". Treating as no address found.`);
       return null;
     }
@@ -610,9 +667,11 @@ Transcript (from ${town}):
  * Geocode an extracted address with the configured provider and keep it only
  * if it is specific enough and inside the target counties/cities.
  * @param {string} address - The address query string.
+ * @param {{ transcript?: string }} [opts] - The call's transcript, to tell a town
+ *   the call names from one only filled in for the channel.
  * @returns {Promise<{ lat: number, lng: number, formatted_address: string, county: string } | null>}
  */
-async function geocodeAddress(address) {
+async function geocodeAddress(address, { transcript } = {}) {
   if (!address || address.trim() === '') {
     logger.info('No address provided for geocoding.');
     return null;
@@ -631,35 +690,138 @@ async function geocodeAddress(address) {
       }
       return acceptOsmResult(hits[0]);
     }
-    return await geocodeAddressFree(address);
+    return await geocodeAddressFree(address, { transcript });
   } catch (error) {
     logger.error(`Error geocoding "${address}" (${geocodingProvider}): ${error.message}`);
     return null;
   }
 }
 
+/** "Elm County" stays; a bare "Elm" becomes "Elm County" for a search. */
+const countyLabel = (c) => (/\b(county|parish|borough)\b/i.test(c) ? c : `${c} County`);
+
 /**
  * Free path: house-number addresses go to the US Census Geocoder, intersections
  * are solved from OpenStreetMap road data, and everything else (or anything
  * those miss) goes to OpenStreetMap Nominatim.
+ *
+ * The town on the address is either one the call names or only the channel's
+ * town (see extractAddress). A named town is binding: a result elsewhere is
+ * dropped. The channel's town is a hint: if nothing matches there, the street
+ * is tried across the coverage area, where a house-number match must be the
+ * very same street and a place found in two towns is too unsure to plot.
+ * Census matches loosely, so its street type must agree either way: given
+ * "4141 Maple Dr, Riverton" it returns "4141 Maple Rd, Riverton".
  */
-async function geocodeAddressFree(address) {
-  const kind = geo.classifyAddress(address);
-  let hit = null;
-  try {
-    if (kind === 'address') hit = await geo.censusAddress(address);
-    else if (kind === 'intersection') hit = await geo.intersection(address, process.env);
-  } catch (e) {
-    logger.warn(`[Geocoding] ${kind} lookup failed for "${address}": ${e.message}`);
-  }
-  if (hit) return applyAreaFilters(hit);
+async function geocodeAddressFree(address, { transcript } = {}) {
+  const { street, city: town } = geo.splitAddress(address);
+  // No transcript (an address typed in by hand): the town is binding.
+  const townIsNamed = !!town && (transcript == null || townSaidIn(town, transcript));
+  const asked = geo.streetKey(street);
 
-  const results = await geo.nominatimSearch(address, process.env, { limit: 1 });
-  if (!results.length) {
-    logger.warn(`OpenStreetMap returned no results for address: "${address}"`);
-    return null;
+  // Is this lookup result the place that was asked for?
+  const fits = (hit) => {
+    const inTown = !!town && resultInTown(hit, town);
+    if (hit.street) { // Census says which street it matched
+      const got = geo.streetKey(hit.street);
+      if (asked.suffix && got.suffix && asked.suffix !== got.suffix) return false;
+      if (inTown) return true;
+      return !townIsNamed && !!asked.name && asked.name === got.name;
+    }
+    return inTown || !townIsNamed;
+  };
+  const tryLookup = async (what, fn) => {
+    try { return await fn(); } catch (e) {
+      logger.warn(`[Geocoding] ${what} lookup failed for "${address}": ${e.message}`);
+      return null;
+    }
+  };
+
+  const kind = geo.classifyAddress(address);
+  const statewide = `${street}, ${GEOCODING_STATE}`;
+  if (kind === 'address') {
+    for (const q of town ? [address, statewide] : [address]) {
+      const hit = await tryLookup('Census', () => geo.censusAddress(q));
+      if (hit && fits(hit) && inCoverage(hit)) return applyAreaFilters(hit);
+    }
+  } else if (kind === 'intersection') {
+    const hit = await tryLookup('intersection', () => geo.intersection(address, process.env));
+    if (hit && fits(hit) && inCoverage(hit)) return applyAreaFilters(hit);
   }
-  return acceptOsmResult(results[0]);
+
+  // OpenStreetMap: as asked (when a town was given), then across the area.
+  // A house number on a town's own channel stays in that town: across the
+  // county it only finds the same street name somewhere else.
+  const areaWide = TARGET_COUNTIES.length && TARGET_COUNTIES.length <= 3
+    ? TARGET_COUNTIES.map((c) => `, ${countyLabel(c)}, ${GEOCODING_STATE}`)
+    : [`, ${GEOCODING_STATE}`];
+  const queries = [];
+  if (town) queries.push({ q: address });
+  if (!(town && !townIsNamed && kind === 'address')) {
+    for (const area of areaWide) queries.push({ q: `${street}${area}`, area });
+  }
+  for (const { q, area } of queries) {
+    const results = await tryLookup('OpenStreetMap', () => geo.nominatimSearch(q, process.env, { limit: 5 }));
+    const found = (results || []).filter((r) => isSpecificOsmResult(r) && fits(r) && inCoverage(r));
+    if (!found.length) continue;
+    const named = town ? found.filter((r) => resultInTown(r, town)) : [];
+    if (named.length) return applyAreaFilters(named[0]);
+    const towns = new Set(found.map((r) => placeKey(r.city) || String(r.county || '')));
+    if (towns.size > 1) {
+      logger.warn(`[Geocoding] "${street}" matches places in ${towns.size} towns; not plotting a guess.`);
+      continue;
+    }
+    // A house number with no town: only if the street exists in one town
+    // ("412 Elm St" could be any of several Elm Streets).
+    if (area && kind === 'address' && !townIsNamed && await streetInSeveralTowns(street, area)) {
+      logger.warn(`[Geocoding] "${street}" with no town: that street is in several towns; not plotting a guess.`);
+      continue;
+    }
+    return applyAreaFilters(found[0]);
+  }
+  logger.warn(`[Geocoding] No match in the coverage area for "${address}"`);
+  return null;
+}
+
+/** True when OpenStreetMap has a street of this name in more than one town of the area. */
+async function streetInSeveralTowns(street, area) {
+  const asked = geo.streetKey(street);
+  const bare = street.replace(/^\d+[a-z]?\s+/i, '');
+  let results = [];
+  try {
+    results = await geo.nominatimSearch(`${bare}${area}`, process.env, { limit: 10 });
+  } catch (_) {
+    return true; // can't tell: don't guess
+  }
+  const towns = new Set(results
+    .filter((r) => r.osmClass === 'highway' && inCoverage(r))
+    .filter((r) => {
+      const got = geo.streetKey(r.road || String(r.formatted_address || '').split(',')[0]);
+      return got.name === asked.name && (!asked.suffix || !got.suffix || got.suffix === asked.suffix);
+    })
+    .map((r) => placeKey(r.city) || String(r.county || '')));
+  return towns.size > 1;
+}
+
+/** A street, highway or specific place: not just a town, county or ZIP. */
+function isSpecificOsmResult(result) {
+  const { lat, lng, formatted_address: displayName, osmType, osmClass, road } = result;
+  if (isNaN(lat) || isNaN(lng) || !displayName) return false;
+  const isCityAdminType = ['city', 'town', 'village', 'municipality', 'administrative', 'county', 'state', 'postcode'].includes(osmType);
+  const isHighwayOrIntersection = (osmClass === 'highway' || osmType === 'intersection');
+  const isSpecificPlace = (osmClass === 'place' && !isCityAdminType) || (!!osmClass && !['place', 'boundary'].includes(osmClass) && !isCityAdminType);
+  return !!road || isSpecificPlace || isHighwayOrIntersection;
+}
+
+/** Inside the target counties and (if a list is set) target cities. Quiet. */
+function inCoverage(result) {
+  if (TARGET_COUNTY_SET.size && (!result.county || !isTargetCounty(result.county))) return false;
+  return !TARGET_CITY_SET.size || resultTowns(result).some(isTargetCity);
+}
+
+/** Every town name a result carries (municipality, town, mailing city…). */
+function resultTowns(result) {
+  return result.towns && result.towns.length ? result.towns : [result.city];
 }
 
 /**
@@ -667,16 +829,12 @@ async function geocodeAddressFree(address) {
  * specific place, then apply the county/city filters.
  */
 function acceptOsmResult(result) {
-  const { lat, lng, formatted_address: displayName, osmType, osmClass, road } = result;
+  const { lat, lng, formatted_address: displayName, osmType, osmClass } = result;
   if (isNaN(lat) || isNaN(lng) || !displayName) {
     logger.warn('Geocoder response missing lat/lon/display name.');
     return null;
   }
-
-  const isCityAdminType = ['city', 'town', 'village', 'municipality', 'administrative', 'county', 'state', 'postcode'].includes(osmType);
-  const isHighwayOrIntersection = (osmClass === 'highway' || osmType === 'intersection');
-  const isSpecificPlace = (osmClass === 'place' && !isCityAdminType) || (!!osmClass && !['place', 'boundary'].includes(osmClass) && !isCityAdminType);
-  if (!road && !isSpecificPlace && !isHighwayOrIntersection) {
+  if (!isSpecificOsmResult(result)) {
     logger.info(`[Filter Action] Skipping result lacking road info and not a specific place/highway (Type: ${osmType}, Class: ${osmClass}): "${displayName}"`);
     return null;
   }
@@ -686,7 +844,8 @@ function acceptOsmResult(result) {
 
 /** Keep only results inside the target counties (and target cities, if set). */
 function applyAreaFilters(result) {
-  const { lat, lng, formatted_address: displayName, county, city } = result;
+  const { lat, lng, formatted_address: displayName, county } = result;
+  const city = resultTowns(result).find(isTargetCity) || result.city;
 
   // Normalized match: case-insensitive and ignores the "County"/"Parish" suffix.
   if (TARGET_COUNTY_SET.size && (!county || !isTargetCounty(county))) {
@@ -854,10 +1013,12 @@ async function extractAddress(transcript, talkGroupId, systemName) {
     : (legacyTown || `${TARGET_COUNTIES.join(' or ')}, ${GEOCODING_STATE}`);
   logger.info(`Extracting address for talk group ID: ${talkGroupId} (${descriptiveTownForLog})`);
 
-  // Town used by the LLM to COMPLETE partial addresses. Only trust an explicit
-  // env-provided town; a talkgroup's alpha_tag (e.g. "City PD Dispatch") is a
-  // channel name, not a place, so we default to the primary GEOCODING_CITY.
-  let townForLLMPrompt = GEOCODING_CITY;
+  // Town used by the LLM to complete an address when the transcript names
+  // none: an explicit TALK_GROUP_<id> town, else the town the channel serves
+  // (from its imported area or name). A county-wide channel gets no town
+  // rather than GEOCODING_CITY: a guessed town sends the lookup to a
+  // look-alike street there.
+  let townForLLMPrompt = meta.channelTown || null;
   if (legacyTown &&
       !legacyTown.toLowerCase().includes('county') &&
       !legacyTown.toLowerCase().includes(' or ')) {
@@ -874,7 +1035,7 @@ async function extractAddress(transcript, talkGroupId, systemName) {
   extractedAddress = extractedAddress
     .replace(/\([^)]*\)/g, '')
     .replace(/Note:.*$/i, '')
-    .replace(/Town Not Specified/gi, GEOCODING_CITY)
+    .replace(/,?\s*Town Not Specified/gi, '')
     .trim();
 
   if (extractedAddress.split(',').length > 3 || extractedAddress.includes('\n')) {
@@ -954,7 +1115,7 @@ async function processTranscriptAndLink(transcript, talkGroupId) {
   }
 
   // Geocode the single extracted address
-  const geocodeResult = await geocodeAddress(extractedAddress);
+  const geocodeResult = await geocodeAddress(extractedAddress, { transcript });
 
   if (geocodeResult) {
     // Hyperlink the address in the original transcript using the geocoded coordinates

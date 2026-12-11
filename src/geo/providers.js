@@ -194,12 +194,20 @@ async function censusAddress(address) {
   const m = j && j.result && j.result.addressMatches && j.result.addressMatches[0];
   if (!m) return null;
   const g = m.geographies || {};
+  const c = m.addressComponents || {};
   return {
     lat: m.coordinates.y,
     lng: m.coordinates.x,
     formatted_address: m.matchedAddress,
     county: firstName(g.Counties) || null,
-    city: censusPlace(g) || (m.addressComponents && m.addressComponents.city) || '',
+    city: censusPlace(g) || c.city || '',
+    // Every name the spot goes by: the municipality, a census place, the
+    // town (county subdivision) and the mailing city, which often differ.
+    towns: [firstName(g['Incorporated Places'], 'BASENAME'), firstName(g['Census Designated Places'], 'BASENAME'),
+      firstName(g['County Subdivisions'], 'BASENAME'), c.city].filter(Boolean),
+    // The street Census matched, which may not be the one asked for: it
+    // matches loosely ("Maple Dr" can come back as "Maple Rd").
+    street: [c.preDirection, c.preType, c.streetName, c.suffixType, c.suffixDirection].filter(Boolean).join(' '),
     kind: 'address',
     source: 'census',
   };
@@ -234,6 +242,7 @@ function normNominatim(x) {
     formatted_address: x.display_name,
     county: a.county || null,
     city: a.city || a.town || a.village || a.hamlet || a.municipality || '',
+    towns: [a.city, a.town, a.village, a.hamlet, a.municipality, a.suburb].filter(Boolean),
     road: a.road || '',
     osmClass: x.class || x.category || '',
     osmType: x.type || '',
@@ -293,6 +302,21 @@ const DIRECTIONS = {
   ne: 'northeast', nw: 'northwest', se: 'southeast', sw: 'southwest',
 };
 const DIR_WORDS = new Set([...Object.keys(DIRECTIONS), ...Object.values(DIRECTIONS)]);
+
+/**
+ * A street reduced for comparing: "4141 N Maple Dr" -> { name: 'maple',
+ * suffix: 'drive' }. Drops the house number and directions; the suffix is ''
+ * when there is none we know.
+ */
+function streetKey(street) {
+  const words = String(street || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(Boolean);
+  if (words.length && /^\d+[a-z]?$/.test(words[0])) words.shift();
+  let suffix = '';
+  if (words.length > 1 && SUFFIX_LOOKUP[words[words.length - 1]]) suffix = SUFFIX_LOOKUP[words.pop()];
+  while (words.length > 1 && DIR_WORDS.has(words[0])) words.shift();
+  while (words.length > 1 && DIR_WORDS.has(words[words.length - 1])) words.pop();
+  return { name: words.join(''), suffix };
+}
 
 function escapeRe(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -423,6 +447,7 @@ out body geom;`;
     formatted_address: `${hit.name} & ${hit.nameB}${area.city || city ? `, ${area.city || city}` : ''}${state ? `, ${state}` : ''}`,
     county: area.county,
     city: area.city || city,
+    towns: [area.city].filter(Boolean),
     kind: 'intersection',
     source: 'osm-roads',
   };
@@ -498,6 +523,7 @@ module.exports = {
   providerName,
   classifyAddress,
   splitAddress,
+  streetKey,
   streetNameRegex,
   censusAddress,
   censusAreaAt,

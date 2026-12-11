@@ -4172,7 +4172,7 @@ async function extractAndProcessAddress(id, transcriptionText, talkGroupID, syst
 
     if (extractedAddress) {
       logger.info(`Extracted Address for ID ${id}: ${extractedAddress}`);
-      const geocodeResult = await geocodeAddress(extractedAddress);
+      const geocodeResult = await geocodeAddress(extractedAddress, { transcript: transcriptionText });
       
       if (geocodeResult) {
         await updateDatabaseWithCoordinates(id, geocodeResult);

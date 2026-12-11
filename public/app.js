@@ -821,6 +821,21 @@ function attemptAutoplay() {
     }
 }
 
+// On phones the map ends where the bottom panel starts, and the live feed box
+// sits just above it, at whatever height the panel wraps to (--panel-h).
+function trackControlPanelHeight() {
+    const panel = document.getElementById('control-panel');
+    if (!panel || typeof ResizeObserver === 'undefined') return;
+    let last = 0;
+    new ResizeObserver(() => {
+        const h = Math.round(panel.getBoundingClientRect().height);
+        if (!h || h === last) return;
+        last = h;
+        document.documentElement.style.setProperty('--panel-h', `${h}px`);
+        if (map) map.invalidateSize();
+    }).observe(panel);
+}
+
 // Initialize map
 function initMap() {
     // Initialize the map with the configuration center and zoom level
@@ -832,6 +847,13 @@ function initMap() {
         zoomControl: !isMobile(),
         tap: true
     });
+    trackControlPanelHeight();
+    // Phones: "12 hours" rather than "Last 12 hours", so the choice fits its box.
+    if (isMobile()) {
+        document.querySelectorAll('#time-filter option').forEach((o) => {
+            o.textContent = o.textContent.replace(/^Last /, '');
+        });
+    }
 
     // Day layer using OpenStreetMap
     // referrerPolicy sends the origin as Referer on tile requests; OSM's tile
@@ -1166,16 +1188,8 @@ function addMarker(call, isNew = false) {
 
         // Add links to the left container
         topLinksContainer.appendChild(streetViewLink);
-        if (correctionLink) {
-            topLinksContainer.appendChild(correctionLink);
-        } else if (authEnabled) {
-            // Show admin-only message for non-admin users when auth is enabled
-            const adminOnlyMsg = document.createElement('span');
-            adminOnlyMsg.className = 'admin-only-message';
-            adminOnlyMsg.textContent = 'Admin Only';
-            adminOnlyMsg.title = 'Edit Marker requires admin privileges';
-            topLinksContainer.appendChild(adminOnlyMsg);
-        }
+        // Visitors simply don't get the edit button (no "Admin Only" placeholder).
+        if (correctionLink) topLinksContainer.appendChild(correctionLink);
 
         // Add both containers to the top container
         topContainer.appendChild(topLinksContainer);
@@ -1217,8 +1231,9 @@ function addMarker(call, isNew = false) {
         contentWrapper.innerHTML = mainContentHTML;
         popupContent.appendChild(contentWrapper);
 
-        // Bind popup with content
-        marker.bindPopup(popupContent);
+        // Bind popup with content. Keep it clear of the ticker and buttons at
+        // the top when the map pans to show it.
+        marker.bindPopup(popupContent, { autoPanPaddingTopLeft: L.point(10, isMobile() ? 80 : 60) });
         
         // Rest of your function remains unchanged
         if (isNew) {
