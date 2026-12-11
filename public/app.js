@@ -1199,7 +1199,7 @@ function addMarker(call, isNew = false) {
         }
         
         // Add transcription and audio controls
-        mainContentHTML += `<br>${call.transcription || 'No transcription available.'}<br>
+        mainContentHTML += `<br>${transcriptionWithTones(call, 'No transcription available.')}<br>
             <div id="waveform-${call.id}" class="waveform"></div>
             <div class="audio-controls">
                 <button class="play-pause" data-call-id="${call.id}" aria-label="Play audio for call ${call.id}">Play</button>
@@ -2346,7 +2346,7 @@ function getAdditionalTranscriptions(callId, skip, container, button) {
                 const newContent = data.map(trans => `
                     <div class="additional-transcription">
                         <small>${formatTimestamp(trans.timestamp)}</small><br>
-                        <p>${trans.transcription}</p>
+                        <p>${transcriptionWithTones(trans, '')}</p>
                         <div id="waveform-${trans.id}" class="waveform"></div>
                         <div class="audio-controls">
                             <button class="play-pause" data-call-id="${trans.id}" aria-label="Play audio for call ${trans.id}">Play</button>
@@ -2467,6 +2467,31 @@ function fitMapToMarkers() {
     } else {
         console.log('No markers to fit');
     }
+}
+
+// Pager tones the server cut out of a call (or turned down), as a label.
+function parsePageTones(call) {
+    let p = call && call.page_tones;
+    if (typeof p === 'string') {
+        try { p = JSON.parse(p); } catch (_) { p = null; }
+    }
+    return p && Array.isArray(p.tones) && p.tones.length ? p : null;
+}
+
+function pageTonesBadge(call) {
+    const p = parsePageTones(call);
+    if (!p) return '';
+    const hz = p.tones.map(t => Math.round(Number(t.hz)) || 0).join(' / ');
+    const what = p.mode === 'quiet' ? 'turned down' : 'cut';
+    return `<span class="page-tones-badge" title="Pager tones ${what}">Page tones ${hz} Hz</span>`;
+}
+
+// Transcription text with the page-tones label in front. A tones-only page has no text.
+function transcriptionWithTones(call, emptyText) {
+    const badge = pageTonesBadge(call);
+    const text = call && call.transcription;
+    if (text) return badge ? `${badge} ${text}` : text;
+    return badge || emptyText;
 }
 
 function formatTimestamp(timestamp) {
@@ -3041,7 +3066,7 @@ function createTalkgroupListItem(call) {
 
     listItem.innerHTML = `
         <span class="talkgroup-item-timestamp">${formatTimestamp(call.timestamp)}</span>
-        <p class="talkgroup-item-transcription">${call.transcription || 'No transcription available.'}</p>
+        <p class="talkgroup-item-transcription">${transcriptionWithTones(call, 'No transcription available.')}</p>
         <div class="talkgroup-item-audio">
             ${call.id ? `  
                 <div id="tg-waveform-${call.id}" class="waveform"></div>
@@ -3716,9 +3741,12 @@ async function checkAdminStatus() {
     authEnabled = data.authEnabled;
     
     console.log(`[Auth] Admin status: ${isAdminUser}, Auth enabled: ${authEnabled}`);
-    // View-only accounts don't get the Settings menu.
+    // Only the admin gets the Settings menu. On a public map everyone else
+    // gets an "Admin sign-in" link instead (it opens Settings, which asks).
     const menu = document.querySelector('.user-management-dropdown');
     if (menu) menu.style.display = authEnabled && !isAdminUser ? 'none' : '';
+    const signIn = document.getElementById('admin-signin-link');
+    if (signIn) signIn.style.display = authEnabled && !isAdminUser && data.publicMap ? '' : 'none';
     
     // If admin status or auth status changed, update existing markers
     if (wasAdmin !== isAdminUser || wasAuthEnabled !== authEnabled) {
@@ -4336,10 +4364,12 @@ function displayLiveFeedItem(call) {
     const contentSpan = document.createElement('span');
     contentSpan.className = 'scroll-content';
     // Initial content based on whether transcription is pending
-    const initialTranscription = (call.transcription && call.transcription !== "[Transcription Pending...]") 
-                               ? call.transcription 
-                               : "[Transcription Pending...]";
-    contentSpan.innerHTML = `<strong>${call.talk_group_name || 'Unknown TG'}</strong>: <span class="transcription-text">${initialTranscription}</span>`;
+    const tones = parsePageTones(call);
+    const tonesOnly = !!(tones && tones.tonesOnly && !call.transcription);
+    const initialTranscription = (call.transcription && call.transcription !== "[Transcription Pending...]")
+                               ? call.transcription
+                               : (tonesOnly ? '' : "[Transcription Pending...]");
+    contentSpan.innerHTML = `<strong>${call.talk_group_name || 'Unknown TG'}</strong>: ${pageTonesBadge(call)} <span class="transcription-text">${initialTranscription}</span>`;
     newItem.appendChild(contentSpan);
 
     liveFeedDisplayContainer.prepend(newItem);
@@ -4376,7 +4406,8 @@ function displayLiveFeedItem(call) {
     }
 
     // Live Audio Logic
-    if (isLiveFeedAudioEnabled && call.id && call.transcription !== "[Transcription Pending...]") { 
+    // A tones-only page is not played: there is nothing to hear but the tones.
+    if (isLiveFeedAudioEnabled && call.id && !tonesOnly && call.transcription !== "[Transcription Pending...]") {
         // Only play audio if transcription is not pending initially
         // console.log(`[LiveFeed] Attempting live audio for TG ${call.talk_group_id}, Call ${call.id}`);
         playLiveAudio(call);

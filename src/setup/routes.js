@@ -37,6 +37,7 @@ const NON_SECRET_KEYS = [
   'ENABLE_SUMMARY_TALK_GROUPS', 'SUMMARY_TALK_GROUPS',
   // Transcription filtering (lets TrunkRecorder users skip transcribing certain TGs)
   'TRANSCRIBE_MODE', 'TRANSCRIBE_TALK_GROUPS',
+  'PAGE_TONES', 'PAGE_TONES_MIN_SECONDS',
   'MAX_CONCURRENT_TRANSCRIPTIONS', 'AUTO_UPDATE',
 ];
 
@@ -469,22 +470,32 @@ function mountSetup(app, deps = {}) {
       });
   });
 
+  // There is always an admin account (user "admin"). Its password has to be a
+  // real one before setup can finish, on every Settings save after that, and
+  // before the map can require a login.
+  function adminPasswordProblem(values) {
+    const pw = String(values.WEBSERVER_PASSWORD || '');
+    if (pw.length >= 8 && pw !== 'changeme') return null;
+    return 'Set an admin password of at least 8 characters (not "changeme"). The admin account, user "admin", signs in to Settings.';
+  }
+
+  // Never let blank secret fields wipe existing stored secrets.
+  function withoutBlankSecrets(body) {
+    const updates = { ...(body || {}) };
+    for (const k of SECRET_KEYS) {
+      if (updates[k] === '' || updates[k] == null) delete updates[k];
+    }
+    return updates;
+  }
+
   app.post('/api/setup/save', (req, res) => {
     try {
-      const updates = req.body || {};
-      // Never let blank secret fields wipe existing stored secrets.
+      const updates = withoutBlankSecrets(req.body);
       const stored = envFile.readValues();
-      for (const k of SECRET_KEYS) {
-        if (updates[k] === '' || updates[k] == null) delete updates[k];
-      }
-      // Login can't be switched on with a blank, short or default admin password.
       const merged = { ...stored, ...updates };
-      if (String(merged.ENABLE_AUTH).toLowerCase() === 'true') {
-        const pw = String(merged.WEBSERVER_PASSWORD || '');
-        if (pw.length < 8 || pw === 'changeme') {
-          return res.status(400).json({ ok: false, error: 'Set an admin password of at least 8 characters (not "changeme") before turning on login.' });
-        }
-      }
+      const needsAdmin = envFile.isSetupComplete() || String(merged.ENABLE_AUTH).toLowerCase() === 'true';
+      const problem = needsAdmin && adminPasswordProblem(merged);
+      if (problem) return res.status(400).json({ ok: false, error: problem });
       // Auto-generate a session secret if missing.
       if (!stored.SESSION_SECRET && !updates.SESSION_SECRET) {
         updates.SESSION_SECRET = envFile.generateSecret();
@@ -498,7 +509,10 @@ function mountSetup(app, deps = {}) {
 
   app.post('/api/setup/finish', (req, res) => {
     try {
-      if (req.body && Object.keys(req.body).length) envFile.writeValues(req.body);
+      const updates = withoutBlankSecrets(req.body);
+      const problem = adminPasswordProblem({ ...envFile.readValues(), ...updates });
+      if (problem) return res.status(400).json({ ok: false, error: problem });
+      if (Object.keys(updates).length) envFile.writeValues(updates);
       // Make sure an API key exists so we can show it to the user.
       let apiKey = null;
       try { apiKey = apiKeys.ensureDefault(); } catch { /* ignore */ }

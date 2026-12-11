@@ -441,6 +441,14 @@
         if (get('TRANSCRIBE_MODE', 'all') !== 'all') {
           talkgroupMultiSelect(c, 'TRANSCRIBE_TALK_GROUPS');
         }
+
+        // --- Pager tones ---------------------------------------------------
+        c.appendChild(el('h1', { style: 'font-size:18px;margin-top:22px' }, 'Pager tones'));
+        c.appendChild(selectField('PAGE_TONES', 'Long tones before a page', [
+          ['cut', 'Cut them out (default)'],
+          ['quiet', 'Turn them down'],
+          ['off', 'Leave the audio as received'],
+        ], 'The steady tones that set off pagers are much louder than voice. The call is labelled "Page tones" either way. Applies to new calls after a restart.'));
       },
     },
 
@@ -530,7 +538,7 @@
       title: 'Network & Auth',
       render(c) {
         c.appendChild(el('h1', {}, 'Network & Access'));
-        c.appendChild(el('p', { class: 'lead' }, 'Ports and optional password protection.'));
+        c.appendChild(el('p', { class: 'lead' }, 'Ports, the admin account, and who can view the map.'));
         if (get('__docker')) {
           c.appendChild(infoBox('<b>Running in Docker.</b> Inside the container the map uses port <b>8080</b> and uploads use port <b>3306</b>. ' +
             'To reach them on different ports of this machine, change the left-hand numbers under <code>ports:</code> in <code>docker-compose.yml</code>.'));
@@ -542,10 +550,21 @@
         if (!get('WEBSERVER_PORT')) set('WEBSERVER_PORT', '80');
         c.appendChild(infoBox('On Linux, binding port <b>80</b> may require running with elevated privileges. On Windows, make sure no other web server (IIS, Skype) is using it.'));
         }
-        c.appendChild(toggleField('ENABLE_AUTH', 'Require login to view the map', 'Recommended if exposed to the internet.'));
-        if (String(get('ENABLE_AUTH')).toLowerCase() === 'true') {
-          c.appendChild(textField('WEBSERVER_PASSWORD', 'Admin password', 'Username is "admin". At least 8 characters. The admin can change settings; add view-only accounts under Users.', { password: true }));
-        }
+        // There is always an admin account; the map itself can be public or need a login.
+        c.appendChild(el('h1', { style: 'font-size:18px;margin-top:22px' }, 'Admin account'));
+        c.appendChild(textField('WEBSERVER_PASSWORD', 'Admin password', 'Username is "admin". At least 8 characters. Only the admin can open Settings or change anything.', { password: true }));
+        c.appendChild(el('h1', { style: 'font-size:18px;margin-top:22px' }, 'Who can view the map'));
+        set('ENABLE_AUTH', String(get('ENABLE_AUTH', 'false')).toLowerCase() === 'true' ? 'true' : 'false');
+        c.appendChild(selectField('ENABLE_AUTH', 'Map access', [
+          ['false', 'Public: anyone with the link can view the map'],
+          ['true', 'Login required: the admin or a view-only account'],
+        ], 'Settings always need the admin login. Add view-only accounts under Users.'));
+      },
+      validate() {
+        const pw = String(get('WEBSERVER_PASSWORD', ''));
+        if (!pw && get('__secretSet_WEBSERVER_PASSWORD')) return null; // keep the saved one
+        if (pw.length < 8 || pw === 'changeme') return 'Set an admin password of at least 8 characters (not "changeme").';
+        return null;
       },
     },
 
@@ -864,7 +883,8 @@
         add('Storage', get('STORAGE_MODE'));
         add('Web port', get('WEBSERVER_PORT', '80'));
         add('Upload port', get('BOT_PORT', '3306'));
-        add('Auth', String(get('ENABLE_AUTH')).toLowerCase() === 'true' ? 'Enabled' : 'Disabled');
+        add('Map access', String(get('ENABLE_AUTH')).toLowerCase() === 'true' ? 'Login required' : 'Public');
+        add('Admin password', get('WEBSERVER_PASSWORD') || get('__secretSet_WEBSERVER_PASSWORD'), true);
         { const n = (get('MAPPED_TALK_GROUPS') || '').split(',').filter(Boolean).length; add('Mapped talkgroups', n ? `${n} ticked` : 'all (none ticked yet)'); }
         add('Target cities', (get('TARGET_CITIES_LIST') || '').split(',').filter(Boolean).length + ' (0 = all)');
         c.appendChild(grid);
@@ -1135,8 +1155,10 @@
     render(c) {
       c.appendChild(el('h1', {}, 'Users'));
       c.appendChild(el('p', { class: 'lead' }, 'Accounts you add here can view the map, the live feed and call audio, but cannot open Settings or change anything. Only "admin" can.'));
-      if (String(get('ENABLE_AUTH')).toLowerCase() !== 'true') {
-        c.appendChild(infoBox('Authentication is currently <b>disabled</b>. Enable it on the Network &amp; Auth tab to use user accounts.', 'warn'));
+      if (!get('__secretSet_WEBSERVER_PASSWORD')) {
+        c.appendChild(infoBox('There is no <b>admin password</b> yet. Set one on the Network &amp; Auth tab and restart, then add accounts here.', 'warn'));
+      } else if (String(get('ENABLE_AUTH')).toLowerCase() !== 'true') {
+        c.appendChild(infoBox('The map is <b>public</b>, so visitors don\'t need an account. These accounts matter once Map access is set to <b>Login required</b> on the Network &amp; Auth tab.'));
       }
       const list = el('div', { class: 'tg-table-wrap' }, 'Loading…');
       c.appendChild(list);
@@ -1190,8 +1212,8 @@
     render(c) {
       c.appendChild(el('h1', {}, 'Active Sessions'));
       c.appendChild(el('p', { class: 'lead' }, 'Logged-in devices/browsers. Terminate any you don\'t recognize.'));
-      if (String(get('ENABLE_AUTH')).toLowerCase() !== 'true') {
-        c.appendChild(infoBox('Authentication is <b>disabled</b>, so there are no sessions to manage.', 'warn'));
+      if (!get('__secretSet_WEBSERVER_PASSWORD')) {
+        c.appendChild(infoBox('There is no <b>admin password</b> yet, so nobody signs in and there are no sessions to manage.', 'warn'));
         return;
       }
       const list = el('div', { class: 'tg-table-wrap' }, 'Loading…');
@@ -1561,6 +1583,8 @@
   }
 
   $('#btn-next').addEventListener('click', async () => {
+    const problem = steps[current] && steps[current].validate && steps[current].validate();
+    if (problem) { toast(problem, 'err'); return; }
     if (!(await saveProgress())) return;
     if (SETTINGS_MODE) { toast('Settings saved. Some changes need a restart.', 'ok'); return; }
     if (current === steps.length - 1) { finish(); return; }

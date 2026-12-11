@@ -158,15 +158,19 @@ Settings live in `.env` (written by the wizard; in Docker it's in the `scanner_d
 | `STORAGE_MODE` | `local` \| `s3` \| `r2` \| `b2` \| `minio` \| `db` |
 | `WEBSERVER_PORT` / `BOT_PORT` | Web and upload ports (outside Docker) |
 | `PUBLIC_DOMAIN` | Public URL for shared audio links; blank for local use |
-| `ENABLE_AUTH` | Require a login to view the map (see **Logins** below) |
+| `ENABLE_AUTH` | `false` = public map, `true` = login required to view it (see **Logins** below) |
+| `PAGE_TONES` | `cut` \| `quiet` \| `off`: what to do with pager tones before a page |
 
 ### Logins
 
-Without a login, anyone who can open the page can also change its settings, so turn one on before putting Scanner Map on the internet: **Settings → Network & Auth → Require login**, with an admin password of at least 8 characters, then restart.
+Setup always creates an **admin** account (password of at least 8 characters). Only the admin can open Settings, manage users, and edit or delete calls. Upgrading from a version without one? Settings asks for the password before it saves anything else.
 
-- **admin** can change settings, manage users, and edit or delete calls.
-- Accounts you add under **Settings → Users** can view the map, the live feed and call audio, and nothing else.
-- With login on, everything except `/api/health` needs a login, call audio included (set `PROTECT_AUDIO=false` to let anyone with a link play it). Uploads from SDRTrunk use their API key as before.
+Then choose who can view the map, under **Settings → Network & Auth → Map access** (restart to apply):
+
+- **Public:** anyone with the link sees the map, the live feed and call audio. An **Admin sign-in** button opens Settings, which asks for the admin password.
+- **Login required:** everything except `/api/health` needs the admin or an account you add under **Settings → Users** (view only), call audio included. Set `PROTECT_AUDIO=false` to let anyone with a link play it.
+
+Uploads from SDRTrunk use their API key either way.
 
 ---
 

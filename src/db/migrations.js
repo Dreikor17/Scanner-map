@@ -60,9 +60,12 @@ function runMigrations(db) {
               addColumnIfMissing(db, 'transcriptions', 'system', 'TEXT', () => {
                 // Safe to index now that the column exists.
                 db.run(`CREATE INDEX IF NOT EXISTS idx_transcriptions_system ON transcriptions(system)`, () => {
-                  migrateTalkGroupsToComposite(db, () => {
-                    log.info('migrations complete (indexes + storage + multi-system ensured)');
-                    resolve();
+                  // page_tones: JSON of the pager tones cut from a call (src/tones/pageTones.js).
+                  addColumnIfMissing(db, 'transcriptions', 'page_tones', 'TEXT', () => {
+                    migrateTalkGroupsToComposite(db, () => {
+                      log.info('migrations complete (indexes + storage + multi-system ensured)');
+                      resolve();
+                    });
                   });
                 });
               });

@@ -1787,6 +1787,18 @@ input[type="time"] {
 }
 
 /* Category Badge Style */
+.page-tones-badge {
+  background-color: var(--hover-color);
+  color: #ffb347;
+  padding: 2px 6px;
+  border-radius: 10px;
+  font-size: 12px;
+  margin-right: 4px;
+  display: inline-block;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
 .category-badge {
   background-color: var(--hover-color);
   color: #00ccff;

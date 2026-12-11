@@ -117,6 +117,12 @@ const path = require('path');
 const bcrypt = require('bcryptjs');
 const { createStorage, isDbMode, buildKey } = require('./src/storage');
 const { runMigrations } = require('./src/db/migrations');
+const pageTones = require('./src/tones/pageTones');
+// Once an admin password is set the admin account exists (and guards Settings).
+const HAS_ADMIN_PASSWORD = !!(WEBSERVER_PASSWORD && String(WEBSERVER_PASSWORD).trim());
+// PAGE_TONES: cut (default) | quiet | off. See src/tones/pageTones.js.
+const PAGE_TONES_MODE = String(process.env.PAGE_TONES || 'cut').toLowerCase();
+const PAGE_TONES_MIN_SECONDS = parseFloat(process.env.PAGE_TONES_MIN_SECONDS) || 0.8;
 const { v4: uuidv4 } = require('uuid');
 const busboy = require('busboy');
 const sqlite3 = require('sqlite3').verbose();
@@ -474,6 +480,21 @@ function detectTwoTone(audioFilePath, transcriptionId, talkGroupID, callback) {
 
 // *** NEW: Queue-based tone detection to prevent race conditions ***
 function detectTwoToneQueued(audioFilePath, transcriptionId, talkGroupID, callback) {
+  // Pager tones already found (and cut) on arrival are not in the audio any more: use those.
+  db.get('SELECT page_tones FROM transcriptions WHERE id = ?', [transcriptionId], (err, row) => {
+    let found = null;
+    try { found = !err && row && row.page_tones ? JSON.parse(row.page_tones) : null; } catch (_) { found = null; }
+    if (found && Array.isArray(found.tones) && found.tones.length) {
+      logger.info(`Two-tone check for ID ${transcriptionId}: page tones ${pageTones.label(found.tones)} found on arrival`);
+      const asDetected = found.tones.map((t) => ({ frequency: t.hz, length: t.end - t.start }));
+      if (callback) callback(true, asDetected, found.tones.length >= 2 ? 'two_tone' : 'long_tone');
+      return;
+    }
+    queueTwoToneDetection(audioFilePath, transcriptionId, talkGroupID, callback);
+  });
+}
+
+function queueTwoToneDetection(audioFilePath, transcriptionId, talkGroupID, callback) {
   // Add to queue instead of running immediately
   toneDetectionQueue.push({
     audioFilePath,
@@ -736,6 +757,9 @@ const allowedPatterns = [
   // Two-tone detection messages (only the main alert)
   /^Dispatch tone detected on TG \d+!/,
 
+  // Pager tones cut or turned down on arrival (src/tones/pageTones.js)
+  /^Page tones /,
+
 ];
 
 // Custom Winston format to filter INFO messages based on allowedPatterns
@@ -987,7 +1011,7 @@ function initializeDatabase() {
     
     db.serialize(() => {
       let tablesCreated = 0;
-      let totalTables = ENABLE_AUTH?.toLowerCase() === 'true' ? 7 : 5;
+      let totalTables = HAS_ADMIN_PASSWORD ? 7 : 5;
       
       const tableCreated = (err, tableName) => {
         if (err) {
@@ -1049,8 +1073,8 @@ function initializeDatabase() {
         FOREIGN KEY(transcription_id) REFERENCES transcriptions(id)
       )`, (err) => tableCreated(err, 'audio_files'));
 
-      // Authentication tables (if auth is enabled)
-      if (ENABLE_AUTH?.toLowerCase() === 'true') {
+      // Account tables (the admin always has one once an admin password is set)
+      if (HAS_ADMIN_PASSWORD) {
         db.run(`CREATE TABLE IF NOT EXISTS users (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           username TEXT UNIQUE NOT NULL,
@@ -1076,21 +1100,21 @@ function initializeDatabase() {
 }
 
 // Function to create admin user if authentication is enabled
+// The admin account ("admin", password WEBSERVER_PASSWORD) always exists once a
+// password is set; it guards Settings whether or not the map itself is public.
 function createAdminUser() {
   return new Promise((resolve, reject) => {
-    if (ENABLE_AUTH?.toLowerCase() !== 'true') {
-      logger.info('Authentication disabled, skipping admin user creation.');
+    if (!HAS_ADMIN_PASSWORD) {
+      logger.warn('No admin password is set yet: Settings stay open until you set one in Settings.');
+      if (ENABLE_AUTH?.toLowerCase() === 'true') {
+        logger.error('ENABLE_AUTH=true needs an admin password (WEBSERVER_PASSWORD); the map stays open until one is set.');
+      }
       resolve();
       return;
     }
 
-    if (WEBSERVER_PASSWORD && (WEBSERVER_PASSWORD === 'changeme' || WEBSERVER_PASSWORD.length < 8)) {
-      logger.error('Login is on but the admin password is weak or the public default ("changeme"). Set a new one in Settings.');
-    }
-    if (!WEBSERVER_PASSWORD) {
-      logger.error('WEBSERVER_PASSWORD not set but authentication is enabled!');
-      reject(new Error('WEBSERVER_PASSWORD required when ENABLE_AUTH=true'));
-      return;
+    if (WEBSERVER_PASSWORD === 'changeme' || WEBSERVER_PASSWORD.length < 8) {
+      logger.error('The admin password is weak or the public default ("changeme"). Set a new one in Settings.');
     }
 
     // Check if admin user already exists
@@ -1207,7 +1231,7 @@ async function initializeBot() {
     // Step 5: Load API keys
     loadApiKeys();
 
-    // Step 6: Create admin user for webserver if auth is enabled
+    // Step 6: Create (or update) the admin account from WEBSERVER_PASSWORD
     await createAdminUser();
 
     // Step 7: Start bot services (call ingestion API, transcription, summaries)
@@ -3001,6 +3025,27 @@ function learnTalkGroup({ talkGroupID, systemName, talkGroupName, talkGroupTag, 
 }
 
 function handleNewAudio(audioData) {
+  // First pass: cut or quiet pager tones before anything stores or transcribes
+  // the file, then come back here with the result.
+  if (!audioData.pageTonesChecked) {
+    const done = (result) => handleNewAudio({ ...audioData, pageTonesChecked: true, pageTones: result });
+    if (PAGE_TONES_MODE === 'off' || isIgnoredFileType(audioData.filename) || !fs.existsSync(audioData.path)) return done(null);
+    const hasSrcList = audioData.srcList && String(audioData.srcList).trim() !== '' && String(audioData.srcList).trim() !== '[]';
+    pageTones
+      .processFile(audioData.path, { mode: PAGE_TONES_MODE, minSeconds: PAGE_TONES_MIN_SECONDS, keepTiming: !!hasSrcList })
+      .then((result) => {
+        if (result) {
+          logger.info(`Page tones ${pageTones.label(result.tones)} in ${audioData.filename}: ${result.mode === 'cut' ? 'cut out' : 'turned down'}${result.tonesOnly ? ' (tones only, not transcribed)' : ''}`);
+        }
+        done(result);
+      })
+      .catch((e) => {
+        logger.warn(`Page tone check failed for ${audioData.filename}, keeping the audio as is: ${e.message}`);
+        done(null);
+      });
+    return;
+  }
+  const pageTonesFound = audioData.pageTones;
   learnTalkGroup(audioData);
   const {
     filename, // The custom generated filename (e.g., with timestamp)
@@ -3128,8 +3173,9 @@ function handleNewAudio(audioData) {
     }
 
     db.run(
-      `INSERT INTO transcriptions (talk_group_id, system, timestamp, transcription, audio_file_path, address, lat, lon) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL)`,
-      [talkGroupID, normalizeSystemLabel(systemName), unixTimestampSeconds, '', storagePath], // Use the Unix timestamp
+      `INSERT INTO transcriptions (talk_group_id, system, timestamp, transcription, audio_file_path, address, lat, lon, page_tones) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?)`,
+      [talkGroupID, normalizeSystemLabel(systemName), unixTimestampSeconds, '', storagePath, // Use the Unix timestamp
+       pageTonesFound ? JSON.stringify(pageTonesFound) : null],
       function (err) {
         if (err) {
           logger.error(`Error inserting initial transcription record for ${filename}:`, err);
@@ -3358,6 +3404,13 @@ function handleNewAudio(audioData) {
                 });
             };
             // --- End common callback definition ---
+
+            // A call that is only pager tones has nothing to transcribe (Whisper would write "you").
+            if (pageTonesFound && pageTonesFound.tonesOnly) {
+              logger.info(`Skipping transcription for ID ${transcriptionId}: page tones only (${pageTones.label(pageTonesFound.tones)})`);
+              processingCallback('');
+              return;
+            }
 
             // --- Transcription whitelist/blacklist gate ---
             // Lets TrunkRecorder users (who can't pre-filter what they upload)

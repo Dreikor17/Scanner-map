@@ -66,22 +66,29 @@ applyBaseSecurity(app); // helmet + compression
 app.use(express.json()); // parse JSON bodies
 app.use('/api/', apiLimiter);
 
-// --- Login gate (only when ENABLE_AUTH=true) ---
-// Everything needs a login: the map and its API, the live feed, call audio
-// (ids are sequential, so open audio would let anyone download every call),
-// the address search and the Settings pages. Only the health check stays open,
-// for Docker. PROTECT_AUDIO=false lets anyone with a link play call audio.
+// --- Login gate ---
+// There is always an admin account (user "admin", password WEBSERVER_PASSWORD,
+// set during setup). Settings and every change need it. ENABLE_AUTH only
+// decides whether *viewing* needs a login as well:
+//   true  the map and its API, the live feed, call audio (ids are sequential,
+//         so open audio would let anyone download every call) and the address
+//         search need the admin or a view-only account;
+//   false the map is public. A login the browser already sends (after the
+//         admin signed in at /settings) is still recognised, for the admin tools.
+// Only the health check stays open, for Docker. PROTECT_AUDIO=false lets anyone
+// with a link play call audio.
 const audioIsPublic = String(process.env.PROTECT_AUDIO || '').toLowerCase() === 'false';
+const ADMIN_PATHS = /^\/(settings|setup|api\/setup)(\/|$)/;
 app.use((req, res, next) => {
   if (req.path === '/api/health') return next();
   if (audioIsPublic && req.path.startsWith('/audio/')) return next();
-  return basicAuth(req, res, next);
+  if (authEnabled || ADMIN_PATHS.test(req.path)) return basicAuth(req, res, next);
+  return optionalAuth(req, res, next);
 });
 
 // --- Setup wizard (also available after first run, e.g. to reconfigure) ---
-// Settings are admin-only once login is on: every other account can only view
-// the map. requireAdmin is a no-op when ENABLE_AUTH is false, so the first-run
-// wizard and auth-less setups are unaffected.
+// Settings are admin-only: every other account can only view the map. Until an
+// admin password exists (first run) there is no one to ask, so they stay open.
 app.use('/api/setup', (req, res, next) => requireAdmin(req, res, next));
 mountSetup(app, { getDb: () => db });
 app.use('/setup', express.static(path.join(__dirname, 'public', 'setup')));
@@ -143,14 +150,16 @@ app.get('/api/geocode/reverse', async (req, res) => {
 });
 
 // Add endpoint to check if current user is admin
+// authEnabled here means "accounts exist, admin tools need the admin";
+// publicMap says whether viewing needs a login.
 app.get('/api/auth/is-admin', async (req, res) => {
-  if (!authEnabled) {
-    return res.json({ isAdmin: false, authEnabled: false });
+  if (!accountsEnabled) {
+    return res.json({ isAdmin: false, authEnabled: false, publicMap: true });
   }
-  
+
   const authHeader = req.headers['authorization'];
   const adminStatus = await isAdminUser(authHeader);
-  res.json({ isAdmin: adminStatus, authEnabled: true });
+  res.json({ isAdmin: adminStatus, authEnabled: true, publicMap: !authEnabled });
 });
 
 // Test endpoint to verify server is working
@@ -168,8 +177,16 @@ try {
   storage = createStorage({ STORAGE_MODE: 'local' });
 }
 
-// Authentication is enabled if ENABLE_AUTH=true
-const authEnabled = ENABLE_AUTH?.toLowerCase() === 'true';
+// accountsEnabled: an admin password is set, so the admin account exists and
+// guards Settings and every change. authEnabled: viewing the map needs a login
+// too (ENABLE_AUTH=true); otherwise the map is public.
+const accountsEnabled = !!(WEBSERVER_PASSWORD && String(WEBSERVER_PASSWORD).trim());
+const authEnabled = accountsEnabled && ENABLE_AUTH?.toLowerCase() === 'true';
+if (!accountsEnabled) {
+  console.warn('[Auth] No admin password is set: Settings are open to anyone who can reach this page. Set one in Settings.');
+} else if (ENABLE_AUTH?.toLowerCase() !== 'true') {
+  console.log('[Auth] The map is public; Settings and changes need the admin login.');
+}
 
 // Session configuration (used only if auth is enabled)
 const SESSION_DURATION = parseInt(SESSION_DURATION_DAYS, 10) * 24 * 60 * 60 * 1000; // Convert days to milliseconds
@@ -200,7 +217,7 @@ db.run(`ALTER TABLE transcriptions ADD COLUMN category TEXT`, err => {
 runMigrations(db).catch((e) => console.error('[Webserver] migrations:', e.message));
 
 // Create authentication tables if authentication is enabled
-if (authEnabled) {
+if (accountsEnabled) {
   db.serialize(() => {
     // Users table
     db.run(`
@@ -479,7 +496,7 @@ Category:`;
 }
 
 function cleanupExpiredSessions() {
-  if (authEnabled) {
+  if (accountsEnabled) {
     db.run('DELETE FROM sessions WHERE expires_at <= datetime("now")', [], (err) => {
       if (err) {
         console.error('Error cleaning up expired sessions:', err);
@@ -491,14 +508,14 @@ function cleanupExpiredSessions() {
 }
 
 // Start session cleanup interval if auth enabled
-if (authEnabled) {
+if (accountsEnabled) {
   setInterval(cleanupExpiredSessions, SESSION_CLEANUP_INTERVAL);
 }
 
 // Authentication Middleware - only applied when authentication is enabled
 const basicAuth = async (req, res, next) => {
   // Skip authentication if disabled in .env
-  if (!authEnabled) {
+  if (!accountsEnabled) {
     return next();
   }
 
@@ -560,10 +577,26 @@ const basicAuth = async (req, res, next) => {
   }
 };
 
+// Public map: never ask for a login, but recognise one the browser already
+// sends (the admin after signing in at /settings), so the admin tools work.
+const optionalAuth = async (req, res, next) => {
+  const authHeader = req.headers['authorization'] || '';
+  if (accountsEnabled && authHeader.startsWith('Basic ')) {
+    try {
+      const user = await verifyBasic(authHeader);
+      if (user) {
+        req.user = user;
+        req.session = await sessionFor(user, req);
+      }
+    } catch (_) { /* treat as a visitor */ }
+  }
+  return next();
+};
+
 // Admin Authentication Middleware
 const adminAuth = async (req, res, next) => {
   // Skip authentication if disabled in .env
-  if (!authEnabled) {
+  if (!accountsEnabled) {
     return next();
   }
 
@@ -594,7 +627,7 @@ const adminAuth = async (req, res, next) => {
 
 // Helper function to check if user is admin
 async function isAdminUser(authHeader) {
-  if (!authEnabled || !authHeader) {
+  if (!accountsEnabled || !authHeader) {
     return false;
   }
 
@@ -783,7 +816,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // Session Management Routes (Only relevant when auth is enabled)
 app.get('/api/sessions/current', (req, res) => {
-  if (authEnabled) {
+  if (accountsEnabled) {
     res.json({
       session: req.session || null,
       user: req.user || null
@@ -797,7 +830,7 @@ app.get('/api/sessions/current', (req, res) => {
 });
 
 app.get('/api/sessions', adminAuth, (req, res) => {
-  if (!authEnabled) {
+  if (!accountsEnabled) {
     return res.json([]);
   }
 
@@ -827,7 +860,7 @@ app.get('/api/sessions', adminAuth, (req, res) => {
 });
 
 app.delete('/api/sessions/:token', adminAuth, (req, res) => {
-  if (!authEnabled) {
+  if (!accountsEnabled) {
     return res.json({ message: 'Authentication is disabled' });
   }
 
@@ -845,7 +878,7 @@ app.delete('/api/sessions/:token', adminAuth, (req, res) => {
 });
 
 app.get('/api/sessions/me', (req, res) => {
-  if (!authEnabled) {
+  if (!accountsEnabled || !req.user) {
     return res.json([]);
   }
 
@@ -867,7 +900,7 @@ app.get('/api/sessions/me', (req, res) => {
 
 // User Management Routes (Admin Only when auth is enabled)
 app.post('/api/users', adminAuth, async (req, res) => {
-  if (!authEnabled) {
+  if (!accountsEnabled) {
     return res.status(400).json({ error: 'Authentication is disabled' });
   }
 
@@ -913,7 +946,7 @@ app.post('/api/users', adminAuth, async (req, res) => {
 });
 
 app.get('/api/users', adminAuth, (req, res) => {
-  if (!authEnabled) {
+  if (!accountsEnabled) {
     return res.json([]);
   }
 
@@ -937,7 +970,7 @@ app.get('/api/users', adminAuth, (req, res) => {
 });
 
 app.delete('/api/users/:id', adminAuth, (req, res) => {
-  if (!authEnabled) {
+  if (!accountsEnabled) {
     return res.status(400).json({ error: 'Authentication is disabled' });
   }
 
@@ -1009,9 +1042,9 @@ app.get('/api/calls', (req, res) => {
   );
 });
 
-// Admin gate for destructive marker ops: open when auth disabled, admin-only when enabled.
+// Admin gate for changes: admin-only once an admin password exists (open only before that, on first run).
 async function requireAdmin(req, res, next) {
-  if (!authEnabled) return next();
+  if (!accountsEnabled) return next();
   try {
     // Accept the Authorization header, or a ?token= query param (used for
     // file download links like the database backup, where headers can't be set).
@@ -1093,7 +1126,7 @@ app.get('/api/additional-transcriptions/:callId', (req, res) => {
 
       db.all(
         `
-        SELECT t.id, t.transcription, t.audio_file_path, t.timestamp, ${tgResolved('alpha_tag')} AS talk_group_name
+        SELECT t.id, t.transcription, t.page_tones, t.audio_file_path, t.timestamp, ${tgResolved('alpha_tag')} AS talk_group_name
         FROM transcriptions t
         WHERE t.talk_group_id = ? AND t.id > ?
         ORDER BY t.id ASC
@@ -1132,7 +1165,7 @@ app.get('/api/talkgroup/:talkgroupId/calls', (req, res) => {
     // Polling request: Get calls strictly newer than the last known ID (limit doesn't apply here)
     console.log(`Polling calls for talkgroup ${talkgroupId} since ID: ${sinceId}`);
     query = `
-      SELECT t.id, t.transcription, t.timestamp, ${tgResolved('alpha_tag')} AS talk_group_name
+      SELECT t.id, t.transcription, t.page_tones, t.timestamp, ${tgResolved('alpha_tag')} AS talk_group_name
       FROM transcriptions t
       WHERE t.talk_group_id = ? AND t.id > ?
         AND t.transcription IS NOT NULL
@@ -1143,7 +1176,7 @@ app.get('/api/talkgroup/:talkgroupId/calls', (req, res) => {
     // Initial load or subsequent page request: Use LIMIT and OFFSET
     console.log(`Fetching calls for talkgroup ${talkgroupId} with limit: ${limit}, offset: ${offset}`);
     query = `
-      SELECT t.id, t.transcription, t.timestamp, ${tgResolved('alpha_tag')} AS talk_group_name
+      SELECT t.id, t.transcription, t.page_tones, t.timestamp, ${tgResolved('alpha_tag')} AS talk_group_name
       FROM transcriptions t
       WHERE t.talk_group_id = ? 
         AND t.transcription IS NOT NULL
@@ -1179,7 +1212,7 @@ app.get('/api/call/:id/details', (req, res) => {
 
   db.get(
     `
-    SELECT t.id, t.transcription, t.timestamp, t.talk_group_id, ${tgResolved('alpha_tag')} AS talk_group_name
+    SELECT t.id, t.transcription, t.page_tones, t.timestamp, t.talk_group_id, ${tgResolved('alpha_tag')} AS talk_group_name
     FROM transcriptions t
     WHERE t.id = ?
     `,
@@ -1341,7 +1374,7 @@ function checkForNewCalls() {
 function checkForLiveFeedCalls() {
   db.all(
     `
-    SELECT t.id, t.talk_group_id, t.transcription, t.timestamp,
+    SELECT t.id, t.talk_group_id, t.transcription, t.page_tones, t.timestamp,
            t.audio_file_path, -- Added audio_file_path for potential use
            ${tgResolved('alpha_tag')} AS talk_group_name
     FROM transcriptions t
@@ -1370,8 +1403,10 @@ function checkForLiveFeedCalls() {
 
               let shouldEmit = false;
               // --- Emission Logic with Timeout ---
-              if (row.transcription) {
-                   // Has transcription, emit immediately
+              let tonesOnly = false;
+              try { tonesOnly = !!(row.page_tones && JSON.parse(row.page_tones).tonesOnly); } catch (_) {}
+              if (row.transcription || tonesOnly) {
+                   // Has transcription (or is a page with nothing to transcribe), emit immediately
                    shouldEmit = true;
               } else {
                    // No transcription yet, check age
@@ -1424,11 +1459,15 @@ server.listen(WEBSERVER_PORT, () => {
   console.log(`Audio URL base: ${getPublicBaseUrl()}/audio/`);
   
   if (authEnabled) {
-    console.log('Authentication: ENABLED');
+    console.log('Authentication: ENABLED (login required to view the map)');
+  } else if (accountsEnabled) {
+    console.log('Authentication: PUBLIC MAP (Settings and changes need the admin login)');
+  } else {
+    console.log('Authentication: DISABLED (no admin password yet)');
+  }
+  if (accountsEnabled) {
     console.log(`Session duration: ${SESSION_DURATION / (24 * 60 * 60 * 1000)} days`);
     console.log(`Max sessions per user: ${MAX_SESSIONS}`);
-  } else {
-    console.log('Authentication: DISABLED');
   }
 });
 
@@ -1576,7 +1615,7 @@ app.get('/api/categories', (req, res) => {
 // Get count of calls that would be purged (Admin Only when auth is enabled)
 app.get('/api/calls/purge-count', async (req, res) => {
   // Check authentication if enabled
-  if (ENABLE_AUTH?.toLowerCase() === 'true') {
+  if (accountsEnabled) {
     const authHeader = req.headers.authorization;
     if (!authHeader || !(await isAdminUser(authHeader))) {
       return res.status(403).json({ error: 'Admin access required' });
@@ -1661,7 +1700,7 @@ app.get('/api/calls/purge-count', async (req, res) => {
 app.post('/api/calls/purge', async (req, res) => {
   try {
     // Check authentication if enabled
-    if (ENABLE_AUTH?.toLowerCase() === 'true') {
+    if (accountsEnabled) {
       const authHeader = req.headers.authorization;
       if (!authHeader || !(await isAdminUser(authHeader))) {
         return res.status(403).json({ error: 'Admin access required' });
@@ -1758,7 +1797,7 @@ app.post('/api/calls/purge', async (req, res) => {
 // Check if there's a purge operation that can be undone
 app.get('/api/calls/can-undo-purge', async (req, res) => {
   // Check authentication if enabled
-  if (ENABLE_AUTH?.toLowerCase() === 'true') {
+  if (accountsEnabled) {
     const authHeader = req.headers.authorization;
     if (!authHeader || !(await isAdminUser(authHeader))) {
       return res.status(403).json({ error: 'Admin access required' });
@@ -1790,7 +1829,7 @@ app.get('/api/calls/can-undo-purge', async (req, res) => {
 app.post('/api/calls/undo-last-purge', async (req, res) => {
   try {
     // Check authentication if enabled
-    if (ENABLE_AUTH?.toLowerCase() === 'true') {
+    if (accountsEnabled) {
       const authHeader = req.headers.authorization;
       if (!authHeader || !(await isAdminUser(authHeader))) {
         return res.status(403).json({ error: 'Admin access required' });
