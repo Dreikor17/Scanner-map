@@ -79,10 +79,37 @@ app.use('/api/', apiLimiter);
 // with a link play call audio.
 const audioIsPublic = String(process.env.PROTECT_AUDIO || '').toLowerCase() === 'false';
 const ADMIN_PATHS = /^\/(settings|setup|api\/setup)(\/|$)/;
+
+// "Log out" leaves this cookie behind, because the browser keeps re-sending the
+// login it was given until it closes. While the cookie is there, that login is
+// ignored: a page that needs a login asks for it again (and drops the cookie, so
+// the login typed next is accepted), and the public map treats the browser as a
+// visitor.
+const SIGNED_OUT_COOKIE = 'scanner_map_signed_out';
+const isSignedOut = (req) => /(?:^|;\s*)scanner_map_signed_out=1(?:;|$)/.test(req.headers.cookie || '');
+const clearSignedOut = (res) => res.append('Set-Cookie', `${SIGNED_OUT_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax`);
+
 app.use((req, res, next) => {
   if (req.path === '/api/health') return next();
+  // The icon needs no login: Unraid's Docker tab shows it, and a browser fetches it
+  // alongside a "sign in again" page (with the old login still attached).
+  if (req.path === '/favicon.ico') return next();
   if (audioIsPublic && req.path.startsWith('/audio/')) return next();
-  if (authEnabled || ADMIN_PATHS.test(req.path)) return basicAuth(req, res, next);
+  const needsLogin = authEnabled || ADMIN_PATHS.test(req.path);
+  if (accountsEnabled && isSignedOut(req)) {
+    const auth = req.headers.authorization || '';
+    if (/^Basic /i.test(auth)) {
+      if (needsLogin) {
+        clearSignedOut(res);
+        res.set('WWW-Authenticate', 'Basic realm="Scanner Map", charset="UTF-8"');
+        return res.status(401).send('Signed out. Sign in again to continue.');
+      }
+      delete req.headers.authorization; // public map: a visitor until they sign in again
+    } else if (!auth && needsLogin) {
+      clearSignedOut(res); // nothing remembered: the login asked for next is a fresh sign-in
+    }
+  }
+  if (needsLogin) return basicAuth(req, res, next);
   return optionalAuth(req, res, next);
 });
 
@@ -160,6 +187,30 @@ app.get('/api/auth/is-admin', async (req, res) => {
   const authHeader = req.headers['authorization'];
   const adminStatus = await isAdminUser(authHeader);
   res.json({ isAdmin: adminStatus, authEnabled: true, publicMap: !authEnabled });
+});
+
+// Log out: end this browser's session and leave the signed-out cookie (see the
+// login gate above), so the login the browser still remembers stops working.
+app.post('/api/auth/logout', async (req, res) => {
+  if (accountsEnabled) {
+    try {
+      if (req.session && req.session.token) {
+        await dbRunP('DELETE FROM sessions WHERE token = ?', [req.session.token]);
+      }
+      const bearer = /^Bearer (\S+)/i.exec(req.headers.authorization || '');
+      if (bearer) await dbRunP('DELETE FROM sessions WHERE token = ?', [bearer[1]]);
+      if (req.user) {
+        await dbRunP(
+          'DELETE FROM sessions WHERE user_id = ? AND ip_address IS ? AND user_agent IS ?',
+          [req.user.id, req.ip || null, req.get('user-agent') || null]
+        );
+      }
+    } catch (err) {
+      console.error('[Auth] Logout:', err.message);
+    }
+  }
+  res.append('Set-Cookie', `${SIGNED_OUT_COOKIE}=1; Path=/; HttpOnly; SameSite=Lax`);
+  res.json({ ok: true });
 });
 
 // Test endpoint to verify server is working

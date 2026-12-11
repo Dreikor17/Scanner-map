@@ -3453,6 +3453,16 @@ function setupUserManagement() {
         });
     }
     
+    // Log out: the page comes back as a visitor on a public map, or at the
+    // login prompt when the map needs a login.
+    document.querySelectorAll('#logout-menu-item, #logout-btn').forEach((item) => {
+        item.addEventListener('click', async (e) => {
+            e.preventDefault();
+            try { await fetch('/api/auth/logout', { method: 'POST' }); } catch (_) { /* reload anyway */ }
+            window.location.replace('/');
+        });
+    });
+
     // Close dropdown when clicking outside
     window.addEventListener('click', function(e) {
         if (!e.target.matches('#user-menu-btn')) {
@@ -3747,7 +3757,14 @@ async function checkAdminStatus() {
     if (menu) menu.style.display = authEnabled && !isAdminUser ? 'none' : '';
     const signIn = document.getElementById('admin-signin-link');
     if (signIn) signIn.style.display = authEnabled && !isAdminUser && data.publicMap ? '' : 'none';
-    
+    // Anyone signed in can log out: the admin from the Settings menu, a
+    // view-only account (on a login-required map) from its own button.
+    const signedIn = authEnabled && (isAdminUser || !data.publicMap);
+    const logoutItem = document.getElementById('logout-menu-item');
+    if (logoutItem) logoutItem.style.display = signedIn && isAdminUser ? '' : 'none';
+    const logoutBtn = document.getElementById('logout-btn');
+    if (logoutBtn) logoutBtn.style.display = signedIn && !isAdminUser ? '' : 'none';
+
     // If admin status or auth status changed, update existing markers
     if (wasAdmin !== isAdminUser || wasAuthEnabled !== authEnabled) {
       updateExistingMarkersForAdminStatus();

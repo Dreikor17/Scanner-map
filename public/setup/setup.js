@@ -1599,6 +1599,15 @@
     try {
       const sess = await fetch('/api/sessions/current').then((r) => r.json()).catch(() => null);
       if (sess && sess.session && sess.session.token) authToken = sess.session.token;
+      // Signed in (not the open, no-password setup): offer Log out in the sidebar.
+      const logoutBtn = $('#logout-btn');
+      if (SETTINGS_MODE && logoutBtn && sess && sess.user && sess.user.username !== 'anonymous') {
+        logoutBtn.style.display = '';
+        logoutBtn.addEventListener('click', async () => {
+          try { await fetch('/api/auth/logout', { method: 'POST' }); } catch (_) { /* go anyway */ }
+          location.replace('/');
+        });
+      }
     } catch (_) { /* no session / auth disabled */ }
     try {
       const status = await api('/api/setup/status');
