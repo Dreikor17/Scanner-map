@@ -356,12 +356,15 @@ function streetKey(street) {
     bare.pop(); // "Hwy 12 W"
     route = routeOf(bare);
   }
-  if (route) return { name: `route${route}`, suffix: '', route };
+  if (route) return { name: `route${route}`, suffix: '', route, dir: '' };
   let suffix = '';
   if (words.length > 1 && SUFFIX_LOOKUP[words[words.length - 1]]) suffix = SUFFIX_LOOKUP[words.pop()];
-  while (words.length > 1 && DIR_WORDS.has(words[0])) words.shift();
-  while (words.length > 1 && DIR_WORDS.has(words[words.length - 1])) words.pop();
-  return { name: words.join(''), suffix, route: '' };
+  // The direction ("W Main St" is not "E Main St"), as its one- or two-letter form.
+  let dir = '';
+  const short = (w) => Object.keys(DIRECTIONS).find((k) => k === w || DIRECTIONS[k] === w);
+  while (words.length > 1 && DIR_WORDS.has(words[0])) dir = dir || short(words.shift());
+  while (words.length > 1 && DIR_WORDS.has(words[words.length - 1])) dir = dir || short(words.pop());
+  return { name: words.join(''), suffix, route: '', dir };
 }
 
 function escapeRe(s) {

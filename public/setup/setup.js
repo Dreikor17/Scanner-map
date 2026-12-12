@@ -331,6 +331,7 @@
         row.appendChild(textField('GEOCODING_COUNTRY', 'Country code', 'e.g. US'));
         c.appendChild(row);
         c.appendChild(textField('GEOCODING_TARGET_COUNTIES', 'Target counties', 'Comma-separated. e.g. Montgomery County, Howard County'));
+        c.appendChild(textField('GEOCODING_AREA_TOWNS', 'Areas served from a town', 'A talkgroup whose area (in your talkgroup list) is a town looks addresses up in that town first. For areas that are not a town, name the town: area=town, comma-separated. e.g. State University=Riverton'));
         const coordRow = el('div', { class: 'row' });
         coordRow.appendChild(textField('MAP_CENTER_LAT', 'Map center latitude', 'Auto-filled above, or enter manually.'));
         coordRow.appendChild(textField('MAP_CENTER_LON', 'Map center longitude', 'Leave blank to use the app default.'));

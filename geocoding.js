@@ -208,6 +208,149 @@ function townSaidIn(town, transcript) {
   return !!t && placeKey(transcript).includes(t);
 }
 
+// A town name followed by one of these is part of a street ("Riverton Rd").
+const STREET_WORDS = new Set([
+  'st', 'street', 'ave', 'av', 'avenue', 'rd', 'road', 'dr', 'drive', 'ln', 'lane', 'ct', 'court',
+  'way', 'blvd', 'boulevard', 'pkwy', 'parkway', 'hwy', 'highway', 'cir', 'circle', 'trl', 'trail',
+  'ter', 'terrace', 'pl', 'place', 'sq', 'square', 'pike', 'frontage', 'county',
+]);
+const TOWN_BY_KEY = new Map(KNOWN_TOWNS.map((town) => [placeKey(town), town]));
+
+// Talkgroup areas that are not a town but are served from one:
+// GEOCODING_AREA_TOWNS="State University=Riverton, Airport=Oak Grove".
+const AREA_TOWNS = new Map(String(process.env.GEOCODING_AREA_TOWNS || '').split(',')
+  .map((pair) => pair.split('=').map((s) => s.trim()))
+  .filter(([area, town]) => area && town)
+  .map(([area, town]) => [normalizePlace(area), town]));
+const DIRECTION_WORDS = new Set(['n', 's', 'e', 'w', 'north', 'south', 'east', 'west']);
+const isHouseNumber = (word) => /^\d+[a-z]?$/.test(word || '');
+
+/** Words of a transcript, for finding town names in it. */
+const wordsOf = (text) => String(text || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().split(' ');
+
+/**
+ * True when words[i..i+len) is a street name rather than a town: followed by
+ * a street type ("Riverton Rd") or after a house number ("460 East Riverton").
+ */
+function partOfStreet(words, i, len) {
+  if (STREET_WORDS.has(words[i + len])) return true;
+  return isHouseNumber(words[i - 1]) || (DIRECTION_WORDS.has(words[i - 1]) && isHouseNumber(words[i - 2]));
+}
+
+/**
+ * The known towns a transcript names, in the order said, each once:
+ * [{ town, explicit }]. `explicit` when said as a place ("city of X",
+ * "village of X", "town of X"); otherwise it may be a unit or agency
+ * ("X Engine 1", "X PD"). A town inside a street name does not count.
+ */
+function townsSaidIn(text) {
+  const words = wordsOf(text);
+  const found = [];
+  for (let i = 0; i < words.length; i += 1) {
+    for (let len = 3; len >= 1; len -= 1) {
+      const town = TOWN_BY_KEY.get(words.slice(i, i + len).join(''));
+      if (!town || i + len > words.length) continue;
+      if (!partOfStreet(words, i, len)) {
+        const explicit = words[i - 1] === 'in'
+          || (words[i - 1] === 'of' && ['city', 'village', 'town', 'township'].includes(words[i - 2]));
+        const seen = found.find((f) => f.town === town);
+        if (seen) seen.explicit = seen.explicit || explicit;
+        else found.push({ town, explicit });
+      }
+      i += len - 1;
+      break;
+    }
+  }
+  return found;
+}
+
+/**
+ * True when the transcript says the town, maybe misheard ("Rivertin" for
+ * Riverton), and not as part of a street.
+ */
+function townHeardIn(town, text) {
+  const key = placeKey(town);
+  if (!key) return false;
+  const words = wordsOf(text);
+  const n = normalizePlace(town).split(' ').length;
+  for (let i = 0; i < words.length; i += 1) {
+    for (const len of [n, n + 1, n - 1].filter((l) => l >= 1)) {
+      if (i + len > words.length || partOfStreet(words, i, len)) continue;
+      const said = words.slice(i, i + len).join('');
+      if (said[0] === key[0] && editDistance(said, key) <= Math.max(1, Math.floor(key.length / 4))) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The town a talkgroup serves: an explicit TALK_GROUP_<id> town, else the
+ * town its imported area or name says ("Riverton PD 1"). County-wide
+ * channels have none.
+ */
+function channelTownOf(talkGroupId, systemName) {
+  const sysKey = String(systemName || '').trim().toLowerCase();
+  const meta = (sysKey && TALK_GROUP_META[`${sysKey}:${talkGroupId}`]) || TALK_GROUP_META[talkGroupId] || {};
+  const legacyTown = TALK_GROUPS[talkGroupId];
+  if (legacyTown && !/county| or /i.test(legacyTown)) return legacyTown;
+  return meta.channelTown || null;
+}
+
+/**
+ * The towns to look an address up in, in order; each one is binding (a
+ * result in another town does not count):
+ *   1. a town the call names as a place ("in the city of X"),
+ *   2. the town the channel serves,
+ *   3. other towns the call names (unit and agency names: "X Engine 1"),
+ *   4. the model's town, if the call says it (perhaps misheard).
+ * `strong` when 1 or 2 gave a town. Without one, the address may also be
+ * looked up across the coverage area (a rescue squad also serves the
+ * townships around its town).
+ */
+function townsToTry(transcript, channelTown, modelTown) {
+  const said = townsSaidIn(transcript);
+  const towns = [];
+  const add = (town) => {
+    if (town && !towns.some((t) => placeKey(t) === placeKey(town))) towns.push(town);
+  };
+  said.filter((s) => s.explicit).forEach((s) => add(s.town));
+  add(channelTown);
+  const strong = towns.length > 0;
+  said.forEach((s) => add(s.town));
+  if (modelTown && townHeardIn(modelTown, transcript)) add(modelTown);
+  return { towns, strong };
+}
+
+/**
+ * Street names close enough to be the same street misheard ("Cortland" and
+ * "Courtland"), compared as streetKey gives them (no type or direction).
+ */
+function similarStreetName(a, b) {
+  if (!a || !b || a === b) return true;
+  const shorter = a.length < b.length ? a : b;
+  const longer = shorter === a ? b : a;
+  // "Wash Ave" for Washington Ave, "St Agnes" for St Agnes the Martyr Ct.
+  if (shorter.length >= 4 && longer.startsWith(shorter)) return true;
+  return editDistance(a, b) <= Math.max(1, Math.floor(longer.length / 4));
+}
+
+/** Letters changed, added, dropped or swapped ("Mapel" / "Maple" is 1). */
+function editDistance(a, b) {
+  const d = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
+  for (let i = 0; i <= a.length; i += 1) d[i][0] = i;
+  for (let j = 0; j <= b.length; j += 1) d[0][j] = j;
+  for (let i = 1; i <= a.length; i += 1) {
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+      }
+    }
+  }
+  return d[a.length][b.length];
+}
+
 /** True when a lookup result lies in the town (any name the spot goes by). */
 function resultInTown(hit, town) {
   const t = placeKey(town);
@@ -250,9 +393,10 @@ function loadTalkGroups(db) {
         const meta = {
           town: (TALK_GROUPS[id] || row.alpha_tag || '').trim(),
           county: (row.county || '').trim() || null,
-          // The town this channel serves, when its area or name says one
-          // ("Riverton PD 1"); county-wide channels have none.
-          channelTown: townNamedIn(row.county) || townNamedIn(row.description),
+          // The town this channel serves: the one set for its area
+          // (GEOCODING_AREA_TOWNS), else the one its area or name says
+          // ("Riverton PD 1"). County-wide channels have none.
+          channelTown: AREA_TOWNS.get(normalizePlace(row.county)) || townNamedIn(row.county) || townNamedIn(row.description),
         };
         // Store under a system-scoped key so overlapping ids across systems keep
         // their own county hint, plus a plain-id key as a best-effort fallback
@@ -671,10 +815,43 @@ Transcript (${town ? `from a ${town} dispatch channel` : 'from a county-wide dis
  *   the call names from one only filled in for the channel.
  * @returns {Promise<{ lat: number, lng: number, formatted_address: string, county: string } | null>}
  */
-async function geocodeAddress(address, { transcript } = {}) {
+async function geocodeAddress(address, { transcript, talkGroupId, systemName } = {}) {
   if (!address || address.trim() === '') {
     logger.info('No address provided for geocoding.');
     return null;
+  }
+
+  // A call from a radio channel: the town comes from the call and its
+  // channel (townsToTry), tried in order, not from the model's answer.
+  if (geocodingProvider === 'free' && transcript != null && talkGroupId != null) {
+    const { street, city } = geo.splitAddress(address);
+    const { towns, strong } = townsToTry(transcript, channelTownOf(talkGroupId, systemName), city);
+    if (city && !towns.some((t) => placeKey(t) === placeKey(city))) {
+      logger.info(`[Geocoding] Ignoring the model's town "${city}": the call does not say it and it is not the channel's.`);
+    }
+    if (towns.length) logger.info(`[Geocoding] "${street}": towns to try, in order: ${towns.join(', ')}`);
+    const inTown = (town, opts) => geocodeAddressFree(`${street}, ${town}, ${GEOCODING_STATE}`, { transcript, townBinding: true, ...opts });
+    try {
+      // The house number (or corner) itself, found in any of the towns, beats
+      // only the street in an earlier one.
+      const exact = geo.classifyAddress(address) !== 'place';
+      if (exact) {
+        for (const town of towns) {
+          const hit = await inTown(town, { exactOnly: true });
+          if (hit) return hit;
+        }
+      }
+      for (const town of towns) {
+        const hit = await inTown(town, { skipExact: exact });
+        if (hit) return hit;
+      }
+      if (!strong) return await geocodeAddressFree(`${street}, ${GEOCODING_STATE}`, { transcript });
+      logger.warn(`[Geocoding] "${street}": no match in ${towns.join(' or ')}; not looking in other towns.`);
+      return null;
+    } catch (error) {
+      logger.error(`Error geocoding "${address}" (${geocodingProvider}): ${error.message}`);
+      return null;
+    }
   }
 
   try {
@@ -713,10 +890,10 @@ const countyLabel = (c) => (/\b(county|parish|borough)\b/i.test(c) ? c : `${c} C
  * Census matches loosely, so its street type must agree either way: given
  * "4141 Maple Dr, Riverton" it returns "4141 Maple Rd, Riverton".
  */
-async function geocodeAddressFree(address, { transcript } = {}) {
+async function geocodeAddressFree(address, { transcript, townBinding = false, exactOnly = false, skipExact = false } = {}) {
   const { street, city: town } = geo.splitAddress(address);
   // No transcript (an address typed in by hand): the town is binding.
-  const townIsNamed = !!town && (transcript == null || townSaidIn(town, transcript));
+  const townIsNamed = !!town && (transcript == null || townBinding || townSaidIn(town, transcript));
   const asked = geo.streetKey(street);
 
   // Is this lookup result the place that was asked for?
@@ -725,15 +902,26 @@ async function geocodeAddressFree(address, { transcript } = {}) {
     if (hit.street) { // Census says which street it matched
       const got = geo.streetKey(hit.street);
       // A route must be the same route ("Hwy M" is not "Hwy G"); a street,
-      // the same street type.
+      // the same street type and direction ("W Main St" is not "E Main St").
       if (asked.route || got.route) {
         if (asked.route !== got.route) return false;
       } else if (asked.suffix && got.suffix && asked.suffix !== got.suffix) return false;
+      if (asked.dir && got.dir && asked.dir !== got.dir) return false;
+      // Census also matches loosely by name ("151 S Grand" -> "151 South St").
+      if (!similarStreetName(asked.name, got.name)) return false;
       if (inTown) return true;
       return !townIsNamed && !!asked.name && asked.name === got.name;
     }
     // OpenStreetMap: a route address must land on that route.
     if (asked.route && hit.road && geo.streetKey(hit.road).route !== asked.route) return false;
+    // A street asked for must be that street, not a place whose name only
+    // shares a word ("460 East Riverton" is not "Riverton East Running Track").
+    if (!asked.route && (kind === 'address' || (kind === 'place' && asked.suffix))) {
+      if (!hit.road) return kind !== 'address';
+      const got = geo.streetKey(hit.road);
+      if (!similarStreetName(asked.name, got.name)) return false;
+      if (asked.dir && got.dir && asked.dir !== got.dir) return false;
+    }
     return inTown || !townIsNamed;
   };
   const tryLookup = async (what, fn) => {
@@ -745,7 +933,11 @@ async function geocodeAddressFree(address, { transcript } = {}) {
 
   const kind = geo.classifyAddress(address);
   const statewide = `${street}, ${GEOCODING_STATE}`;
-  if (kind === 'address') {
+  // exactOnly: the house number or corner, nothing looser. skipExact: that
+  // was already tried, go straight to OpenStreetMap.
+  if (skipExact) {
+    // (falls through to OpenStreetMap below)
+  } else if (kind === 'address') {
     for (const q of town ? [address, statewide] : [address]) {
       const hit = await tryLookup('Census', () => geo.censusAddress(q));
       if (hit && fits(hit) && inCoverage(hit)) return applyAreaFilters(hit);
@@ -764,6 +956,7 @@ async function geocodeAddressFree(address, { transcript } = {}) {
     const hit = await tryLookup('intersection', () => geo.intersection(address, process.env));
     if (hit && fits(hit) && inCoverage(hit)) return applyAreaFilters(hit);
   }
+  if (exactOnly) return null;
 
   // OpenStreetMap: as asked (when a town was given), then across the area.
   // A house number on a town's own channel stays in that town: across the
@@ -1049,16 +1242,10 @@ async function extractAddress(transcript, talkGroupId, systemName) {
   logger.info(`Extracting address for talk group ID: ${talkGroupId} (${descriptiveTownForLog})`);
 
   // Town used by the LLM to complete an address when the transcript names
-  // none: an explicit TALK_GROUP_<id> town, else the town the channel serves
-  // (from its imported area or name). A county-wide channel gets no town
+  // none: the town the channel serves. A county-wide channel gets no town
   // rather than GEOCODING_CITY: a guessed town sends the lookup to a
-  // look-alike street there.
-  let townForLLMPrompt = meta.channelTown || null;
-  if (legacyTown &&
-      !legacyTown.toLowerCase().includes('county') &&
-      !legacyTown.toLowerCase().includes(' or ')) {
-    townForLLMPrompt = legacyTown;
-  }
+  // look-alike street there. (geocodeAddress decides the town again.)
+  const townForLLMPrompt = channelTownOf(talkGroupId, systemName);
 
   let extractedAddress = await extractAddressWithLLM(transcript, townForLLMPrompt);
 
@@ -1150,7 +1337,7 @@ async function processTranscriptAndLink(transcript, talkGroupId) {
   }
 
   // Geocode the single extracted address
-  const geocodeResult = await geocodeAddress(extractedAddress, { transcript });
+  const geocodeResult = await geocodeAddress(extractedAddress, { transcript, talkGroupId });
 
   if (geocodeResult) {
     // Hyperlink the address in the original transcript using the geocoded coordinates

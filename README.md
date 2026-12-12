@@ -52,6 +52,8 @@ Two Node processes run from one launcher and share one SQLite database: the **bo
 
 An AI model finds the address in each transcript: **Ollama** (free, runs on your own machine or another one on your network) or **OpenAI**.
 
+**Which town.** With free geocoding, the address is looked up in one town at a time, and a match somewhere else does not count: first a town the call names as a place ("in the city of Riverton"), then the town the talkgroup serves (from its area or name in your talkgroup list, such as "Riverton PD 1", or the town set for its area in Settings), then other towns the call names ("Riverton Engine 1"). A house number found in any of these towns beats just the street in an earlier one. A town inside a street name ("Riverton Road") is not a town. With no town at all (a county-wide channel that names none), a house number is plotted only if that street exists in one town.
+
 **Incidents.** Calls about the same place are shown as one marker. A call joins a marker when its address is within 200 m of it and the marker had a call in the last hour, on any channel; the marker's popup lists every call with its own audio, and a small number on the marker shows how many it holds. A call that could belong to two markers starts its own, because a wrong link is worse than a missing one. Moving or deleting a marker as admin acts on all of its calls.
 
 **Follow-ups.** On fire and EMS talkgroups, radio traffic from the units sent to an incident is listed in its marker too, although those calls carry no address. A unit is tied to the incident when it answers the page by name ("Engine 9 responding"), and its radio is then followed until it says it is done, goes quiet for 20 minutes or answers another page. Dispatchers are never followed, and law talkgroups are left out, because an officer moves from one call to the next. This needs a radio recorder that sends the radio ID with each call.
@@ -157,6 +159,7 @@ Settings live in `.env` (written by the wizard; in Docker it's in the `scanner_d
 | `GEOCODING_PAID_DAILY_LIMIT` | Daily cap on paid lookups (default 500) |
 | `NOMINATIM_URL` / `OVERPASS_URL` | Your own OpenStreetMap servers (optional) |
 | `GEOCODING_TARGET_COUNTIES` / `TARGET_CITIES_LIST` | Where calls are allowed to plot |
+| `GEOCODING_AREA_TOWNS` | Talkgroup areas that are not a town but are served from one, as `area=town` pairs (e.g. `State University=Riverton`); see **Which town** |
 | `MAPPED_TALK_GROUPS` | Talkgroups to map (`id` or `system:id`); empty = all |
 | `TRANSCRIPTION_MODE` | `local` \| `remote` \| `openai` \| `icad` |
 | `TRANSCRIBE_MODE` / `TRANSCRIBE_TALK_GROUPS` | `all` \| `whitelist` \| `blacklist` + the talkgroup list |
