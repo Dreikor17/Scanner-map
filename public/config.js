@@ -34,9 +34,9 @@ const config = {
     },
     pd: {
       iconUrl: 'pd.png',
-      iconSize: [32, 32],
-      iconAnchor: [16, 32],
-      popupAnchor: [0, -32]
+      iconSize: [40, 23], // the picture is wide: a square box squashed the car
+      iconAnchor: [20, 23],
+      popupAnchor: [0, -23]
     },
     fire: {
       iconUrl: 'fire.png',
@@ -44,23 +44,14 @@ const config = {
       iconAnchor: [16, 32],
       popupAnchor: [0, -32]
     },
-    house: {
-      iconUrl: 'house.png',
-      iconSize: [32, 32],
-      iconAnchor: [16, 32],
-      popupAnchor: [0, -32]
+    ems: {
+      iconUrl: 'ems.svg',
+      iconSize: [28, 28],
+      iconAnchor: [14, 28],
+      popupAnchor: [0, -28]
     }
   },
-  
-  // Permanent locations
-  permanentLocations: {
-    houses: [
-      { lat: 39.078925, lng: -76.933018 },
-      // Add more locations as needed maybe fire stations and pd stations?
-      // { lat: 38.9907, lng: -87.402731 },
-    ]
-  },
-  
+
   // Audio settings
   audio: {
     notificationSound: '/notification-sound.mp3',
@@ -69,7 +60,15 @@ const config = {
   
   // Marker classification rules
   markerClassification: {
-    // Rules to determine which icon to use for each marker, looks at talkgroup names.
+    // The tag of the talkgroup (the "Tag" column of your talkgroup list, such as
+    // "Law Dispatch" or "Fire-Tac") is checked first. A tag that starts with one
+    // of these words gets that icon. Upper and lower case do not matter.
+    tags: {
+      police: ['Law'],
+      fire: ['Fire'],
+      ems: ['EMS']
+    },
+    // Used when the tag decides nothing: looks at talkgroup names.
     // Format: { type: [string match patterns] }
     police: [
       'TXDPS Tyler 1',

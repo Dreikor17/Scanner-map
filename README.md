@@ -54,6 +54,8 @@ An AI model finds the address in each transcript: **Ollama** (free, runs on your
 
 **Incidents.** Calls about the same place are shown as one marker. A call joins a marker when its address is within 200 m of it and the marker had a call in the last hour, on any channel; the marker's popup lists every call with its own audio, and a small number on the marker shows how many it holds. A call that could belong to two markers starts its own, because a wrong link is worse than a missing one. Moving or deleting a marker as admin acts on all of its calls.
 
+**Marker icons.** A marker's icon follows the tag of the talkgroup of its first call: a tag that starts with "Law" gets the police car, "Fire" the fire truck and "EMS" the ambulance. Talkgroups with no such tag are matched by name, and anything left gets a plain pin. The rules are in `public/config.js` under `markerClassification`.
+
 ---
 
 ## 🐳 Install with Docker (recommended)

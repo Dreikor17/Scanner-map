@@ -419,30 +419,6 @@ function updatePulsingMarkerPositions() {
     });
 }
 
-function addPermanentHouseMarkers() {
-    // Create a separate layer group for permanent markers
-    const houseMarkersGroup = L.layerGroup();
-
-    // Add each house to the map
-    appConfig.permanentLocations.houses.forEach(location => {
-        // Create marker
-        const marker = L.marker([location.lat, location.lng], { 
-            icon: customIcons.house,
-            zIndexOffset: 1000,  // Ensure houses appear above other markers
-            interactive: false   // This makes the marker non-interactive (no click events)
-        });
-        
-        // Add the marker to the permanent layer group
-        houseMarkersGroup.addLayer(marker);
-    });
-
-    // Add the permanent markers layer to the map
-    map.addLayer(houseMarkersGroup);
-    
-    // Store the layer group in a global variable to avoid it being garbage collected
-    window.houseMarkersGroup = houseMarkersGroup;
-}
-
 function setupTimeFilter() {
     const timeFilterSelect = document.getElementById('time-filter');
     timeFilterSelect.addEventListener('change', handleTimeFilterChange);
@@ -965,7 +941,6 @@ function initMap() {
 
     map.on('zoomend', function() {
         console.log('Current zoom level:', map.getZoom());
-        addPermanentHouseMarkers();
     });
 }
 
@@ -1266,7 +1241,7 @@ function showNewCallBanner(talkGroup, category) {
 function addMarker(call, isNew = false) {
     console.log('Adding marker for call:', call);
     if (isValidCall(call)) {
-        const icon = getMarkerIcon(call.talk_group_name, call.talk_group_id, call.audio_file_path);
+        const icon = getMarkerIcon(call.talk_group_name, call.talk_group_id, call.audio_file_path, call.talk_group_tag);
         console.log('Icon assigned:', icon);
         const marker = L.marker([call.lat, call.lon], { icon: icon });
         
@@ -2266,11 +2241,23 @@ function startMarkerRelocation(callId, originalMarker, modal) {
 }
 
 // Get Marker Icon Based on Call Data
-function getMarkerIcon(talkGroupName, talkGroupId, audioFilePath) {
-    console.log('getMarkerIcon input:', { talkGroupName, talkGroupId, audioFilePath });
+function getMarkerIcon(talkGroupName, talkGroupId, audioFilePath, talkGroupTag) {
+    console.log('getMarkerIcon input:', { talkGroupName, talkGroupId, audioFilePath, talkGroupTag });
 
     talkGroupName = talkGroupName || '';
     audioFilePath = audioFilePath || '';
+
+    // The talkgroup's tag decides first (see markerClassification.tags in config.js).
+    const tag = String(talkGroupTag || '').trim().toLowerCase();
+    const tagRules = appConfig.markerClassification.tags || {};
+    if (tag) {
+        for (const [type, iconKey] of [['police', 'pd'], ['fire', 'fire'], ['ems', 'ems']]) {
+            const starts = (tagRules[type] || []).some(word => word && tag.startsWith(String(word).toLowerCase()));
+            if (starts && customIcons[iconKey]) {
+                return customIcons[iconKey];
+            }
+        }
+    }
 
     // Check audio path classifications first
     if (audioFilePath) {
