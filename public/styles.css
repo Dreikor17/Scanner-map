@@ -3002,3 +3002,42 @@ place-autocomplete-element::part(icon) {
     .custom-popup .audio-controls { margin: 6px 0 0; }
     .custom-popup .audio-controls button { margin: 3px 2px; }
 }
+
+/* --- Incidents: one marker per incident, later calls listed in its popup --- */
+.incident-calls:empty { display: none; }
+.incident-calls {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-color);
+    max-height: 240px;
+    overflow-y: auto;
+    padding-right: 8px; /* clear of the scrollbar */
+}
+@media screen and (max-width: 768px) {
+    .incident-calls { max-height: 170px; margin-top: 6px; padding-top: 6px; }
+}
+.incident-calls-title {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: #00ccff;
+    margin-bottom: 4px;
+}
+.incident-call { padding: 6px 0; border-top: 1px dashed var(--border-color); }
+.incident-calls-title + .incident-call { border-top: 0; padding-top: 0; }
+.incident-call-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.incident-call-head small { opacity: 0.75; text-align: right; }
+.incident-call audio { display: block; width: 100%; height: 30px; margin-top: 4px; }
+/* The number of calls a marker stands for */
+.leaflet-tooltip.incident-count {
+    background: #00ccff;
+    color: #000;
+    border: 0;
+    border-radius: 9px;
+    padding: 0 5px;
+    font-size: 11px;
+    font-weight: bold;
+    line-height: 16px;
+    box-shadow: 0 0 3px rgba(0, 0, 0, 0.6);
+}
+.leaflet-tooltip.incident-count::before { display: none; }

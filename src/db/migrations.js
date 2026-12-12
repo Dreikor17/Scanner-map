@@ -34,6 +34,30 @@ function runMigrations(db) {
     `CREATE INDEX IF NOT EXISTS idx_talk_groups_id
        ON talk_groups(id)`,
 
+    // ----- Incidents: calls about the same event, grouped (src/incidents.js) -----
+    `CREATE TABLE IF NOT EXISTS incidents (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       first_ts INTEGER NOT NULL,
+       last_ts INTEGER NOT NULL,
+       lat REAL NOT NULL,
+       lon REAL NOT NULL,
+       address TEXT,
+       call_count INTEGER NOT NULL DEFAULT 1
+     )`,
+    `CREATE INDEX IF NOT EXISTS idx_incidents_last
+       ON incidents(last_ts)`,
+    // The radios heard on each call. Its own table, so "SELECT t.*" map
+    // queries never send radio IDs to browsers.
+    `CREATE TABLE IF NOT EXISTS call_radios (
+       transcription_id INTEGER NOT NULL,
+       seq INTEGER NOT NULL DEFAULT 0,
+       radio_id TEXT NOT NULL,
+       alias TEXT,
+       PRIMARY KEY (transcription_id, seq)
+     )`,
+    `CREATE INDEX IF NOT EXISTS idx_call_radios_radio
+       ON call_radios(radio_id)`,
+
     // ----- New columns for externalized audio storage (nullable, backwards compatible) -----
     // storage_key  : object key in the configured storage backend
     // storage_mode : which backend the audio lives in (local/s3/r2/b2/minio/db)
@@ -62,9 +86,11 @@ function runMigrations(db) {
                 db.run(`CREATE INDEX IF NOT EXISTS idx_transcriptions_system ON transcriptions(system)`, () => {
                   // page_tones: JSON of the pager tones cut from a call (src/tones/pageTones.js).
                   addColumnIfMissing(db, 'transcriptions', 'page_tones', 'TEXT', () => {
-                    migrateTalkGroupsToComposite(db, () => {
-                      log.info('migrations complete (indexes + storage + multi-system ensured)');
-                      resolve();
+                    addIncidentLinks(db, () => {
+                      migrateTalkGroupsToComposite(db, () => {
+                        log.info('migrations complete (indexes + storage + multi-system + incidents ensured)');
+                        resolve();
+                      });
                     });
                   });
                 });
@@ -99,6 +125,35 @@ function addColumnIfMissing(db, table, column, type, cb) {
         log.info(`added column ${table}.${column}`);
       }
       cb();
+    });
+  });
+}
+
+/**
+ * A call's incident (incident_id) and why it was linked to it (link_reason),
+ * with the indexes the grouping uses. The two partial indexes keep its
+ * every-few-seconds queries instant however many calls are stored: one holds
+ * only located calls not grouped yet, the other only grouped calls that lost
+ * their location.
+ */
+function addIncidentLinks(db, cb) {
+  addColumnIfMissing(db, 'transcriptions', 'incident_id', 'INTEGER', () => {
+    addColumnIfMissing(db, 'transcriptions', 'link_reason', 'TEXT', () => {
+      const indexes = [
+        `CREATE INDEX IF NOT EXISTS idx_transcriptions_incident
+           ON transcriptions(incident_id)`,
+        `CREATE INDEX IF NOT EXISTS idx_transcriptions_unlinked
+           ON transcriptions(timestamp) WHERE incident_id IS NULL AND lat IS NOT NULL`,
+        `CREATE INDEX IF NOT EXISTS idx_transcriptions_detached
+           ON transcriptions(incident_id) WHERE incident_id IS NOT NULL AND lat IS NULL`,
+      ];
+      // Errors (no transcriptions table yet on a new install) are retried on the next start.
+      const next = () => {
+        const sql = indexes.shift();
+        if (!sql) return cb();
+        return db.run(sql, () => next());
+      };
+      next();
     });
   });
 }

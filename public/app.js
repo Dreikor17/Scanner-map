@@ -30,6 +30,11 @@ let isSearchingForTargetCall = false; // NEW: State for target search
 let isAdminUser = false; // NEW: Track admin status
 let authEnabled = false; // NEW: Track if authentication is enabled
 
+// One marker per incident: the incident's first call owns the marker, and its
+// later calls are listed in that marker's popup.
+const incidentAnchors = {}; // incident id -> call id of its marker
+const callAnchors = {};     // call id listed inside a marker -> that marker's call id
+
 const USER_LOCATION_ZOOM_LEVEL = 16; // ENSURE THIS GLOBAL CONSTANT IS DECLARED
 
 // NEW: Variables for Talkgroup Modal
@@ -689,9 +694,13 @@ function updatePopupTimestamps() {
     if (marker && marker.isPopupOpen()) {
       const timestampContainer = marker.getPopup().getContent().querySelector('.popup-timestamp');
       if (timestampContainer) {
-        const callTimestamp = allMarkers[callId].timestamp;
+        const callTimestamp = allMarkers[callId].startedAt ?? allMarkers[callId].timestamp;
         timestampContainer.innerHTML = `<small>${formatTimestamp(callTimestamp)}</small>`;
       }
+      marker.getPopup().getContent().querySelectorAll('.incident-call').forEach(item => {
+        const time = item.querySelector('.incident-call-time');
+        if (time) time.textContent = formatTimestamp(Number(item.dataset.timestamp));
+      });
     }
   });
 }
@@ -1050,8 +1059,15 @@ function handleReconnect() {
 function handleNewCall(call) {
     console.log('Received newCall event:', call);
 
-    if (markers[call.id]) {
+    if (markers[call.id] || callAnchors[call.id]) {
         console.log(`Call ID ${call.id} already exists. Skipping.`);
+        return;
+    }
+
+    // A call for an incident that is already on the map joins its marker.
+    const anchorId = call.incident_id != null ? incidentAnchors[call.incident_id] : undefined;
+    if (anchorId !== undefined && markers[anchorId] && isValidCall(call)) {
+        handleIncidentUpdate(anchorId, call);
         return;
     }
 
@@ -1106,6 +1122,112 @@ function handleNewCall(call) {
     }
 }
 
+
+// Add a later call of an incident to its marker's popup, in time order.
+function addCallToIncident(anchorId, call) {
+    const marker = markers[anchorId];
+    const entry = allMarkers[anchorId];
+    if (!marker || !entry || !marker.incidentList) return null;
+
+    callAnchors[call.id] = anchorId;
+    entry.extraCalls = (entry.extraCalls || 0) + 1;
+    // Search covers every call; the time filter goes by the latest one.
+    entry.transcription += ' ' + String(call.transcription || '').toLowerCase();
+    entry.timestamp = Math.max(entry.timestamp, call.timestamp);
+
+    const list = marker.incidentList;
+    let title = list.querySelector('.incident-calls-title');
+    if (!title) {
+        title = document.createElement('div');
+        title.className = 'incident-calls-title';
+        list.appendChild(title);
+    }
+    title.textContent = `${entry.extraCalls} more call${entry.extraCalls === 1 ? '' : 's'} at this place`;
+
+    const item = document.createElement('div');
+    item.className = 'incident-call';
+    item.dataset.timestamp = call.timestamp;
+    item.innerHTML = `
+        <div class="incident-call-head">
+            <b>${call.talk_group_name || 'Unknown Talk Group'}</b>
+            <small class="incident-call-time">${formatTimestamp(call.timestamp)}</small>
+        </div>
+        <div class="incident-call-text">${transcriptionWithTones(call, 'No transcription available.')}</div>
+        <audio controls preload="none" src="/audio/${call.id}"></audio>
+    `;
+    const audio = item.querySelector('audio');
+    audio.addEventListener('play', () => { audio.volume = Math.min(1, Math.max(0, globalVolumeLevel)); });
+
+    const later = Array.from(list.querySelectorAll('.incident-call'))
+        .find(other => Number(other.dataset.timestamp) > call.timestamp);
+    list.insertBefore(item, later || null);
+
+    // The number on the marker: how many calls it stands for.
+    const count = String(entry.extraCalls + 1);
+    if (marker.getTooltip()) {
+        marker.setTooltipContent(count);
+    } else {
+        marker.bindTooltip(count, { permanent: true, direction: 'right', offset: [-2, -34], className: 'incident-count', interactive: false });
+    }
+
+    if (marker.isPopupOpen()) marker.getPopup().update();
+    return item;
+}
+
+// True when a marker passes the time, search and category filters.
+function markerMatchesFilters(entry) {
+    const since = Date.now() - timeRangeHours * 60 * 60 * 1000;
+    const term = currentSearchTerm.toLowerCase();
+    return entry.timestamp * 1000 >= since
+        && (entry.transcription.includes(term) || (entry.category || '').toLowerCase().includes(term))
+        && (!selectedCategory || entry.category === selectedCategory);
+}
+
+// Play the call that just joined an incident, once its popup is open.
+function playIncidentAutoplay(marker) {
+    const audio = marker.incidentAutoplay;
+    marker.incidentAutoplay = null;
+    if (!audio || isNewCallAudioMuted) return;
+    // One call at a time: the newest one.
+    marker.incidentList.querySelectorAll('audio').forEach(other => { if (other !== audio) other.pause(); });
+    const anchorId = getCallIdFromMarker(marker);
+    if (anchorId && wavesurfers[anchorId] && wavesurfers[anchorId].isPlaying()) wavesurfers[anchorId].pause();
+    audio.scrollIntoView({ block: 'nearest' });
+    audio.play().catch(() => {}); // browsers refuse sound before the first click
+}
+
+// A new call arrived for an incident that is already on the map.
+function handleIncidentUpdate(anchorId, call) {
+    const marker = markers[anchorId];
+    const entry = allMarkers[anchorId];
+    const item = addCallToIncident(anchorId, call);
+    if (!item) return;
+    console.log(`Call ${call.id} joined the marker of call ${anchorId} (incident ${call.incident_id}).`);
+
+    // Back on the map if the time filter had dropped it.
+    if (!entry.visible && markerMatchesFilters(entry)) {
+        markerGroups.addLayer(marker);
+        entry.visible = true;
+    }
+    if (!entry.visible) return;
+
+    showNewCallBanner(call.talk_group_name || 'Unknown Talk Group', call.category || entry.category || 'OTHER');
+
+    // The incident moves to the front of the pulsing "newest" markers.
+    const at = newestCallIds.indexOf(anchorId);
+    if (at > -1) newestCallIds.splice(at, 1);
+    newestCallIds.unshift(anchorId);
+    if (newestCallIds.length > MAX_PULSING_MARKERS) removePulsingEffect(newestCallIds.pop());
+    addPulsingEffectToMarker(anchorId);
+
+    if (isTrackingNewCalls) {
+        marker.incidentAutoplay = item.querySelector('audio');
+        if (marker.isPopupOpen()) playIncidentAutoplay(marker);
+        else enqueueAnimation(marker, () => handleMarkerVisibility(marker));
+    }
+    if (!isNewCallAudioMuted) playNewCallSound();
+    updateCategoryCounts();
+}
 
 // Function to show the new call banner
 function showNewCallBanner(talkGroup, category) {
@@ -1231,6 +1353,12 @@ function addMarker(call, isNew = false) {
         contentWrapper.innerHTML = mainContentHTML;
         popupContent.appendChild(contentWrapper);
 
+        // Later calls of the same incident are listed here (addCallToIncident).
+        const incidentList = document.createElement('div');
+        incidentList.className = 'incident-calls';
+        popupContent.appendChild(incidentList);
+        marker.incidentList = incidentList;
+
         // Bind popup with content. Keep it clear of the ticker and buttons at
         // the top when the map pans to show it.
         marker.bindPopup(popupContent, { autoPanPaddingTopLeft: L.point(10, isMobile() ? 80 : 60) });
@@ -1250,6 +1378,7 @@ function addMarker(call, isNew = false) {
                     playWaveSurferAudio(call.id, wavesurfers, this);
                 }
             });
+            playIncidentAutoplay(this);
 
             const popupElement = this.getPopup().getElement();
 
@@ -1298,6 +1427,7 @@ function addMarker(call, isNew = false) {
                     playPauseButton.textContent = 'Play';
                 }
             }
+            this.incidentList.querySelectorAll('audio').forEach(audio => audio.pause());
              // Optional: Remove history button listener on close?
              // const historyButton = this.getPopup()?.getElement()?.querySelector('.talkgroup-history-btn');
              // if (historyButton) historyButton.removeEventListener('click', handleShowTalkgroupHistory);
@@ -1309,9 +1439,12 @@ function addMarker(call, isNew = false) {
             marker: marker, 
             transcription: call.transcription.toLowerCase(), 
 			category: call.category ? call.category.toUpperCase() : 'OTHER', // Ensure uppercase for category matching
-            timestamp: call.timestamp,
+            timestamp: call.timestamp, // the latest call's, once more calls join
+            startedAt: call.timestamp,
+            extraCalls: 0,
             visible: true
         };
+        if (call.incident_id != null) incidentAnchors[call.incident_id] = call.id;
 
         // Update heatmap if active
         if (document.getElementById('enable-heatmap').checked) {
@@ -1362,7 +1495,11 @@ function showCorrectionModal(callId, marker) {
 
   // Handle delete
   document.getElementById('delete-marker').addEventListener('click', () => {
-    if (confirm('Are you sure you want to delete this marker? This action cannot be undone.')) {
+    const callCount = 1 + ((allMarkers[callId] && allMarkers[callId].extraCalls) || 0);
+    const question = callCount > 1
+      ? `This marker holds ${callCount} calls. Delete the marker and all ${callCount} calls? This action cannot be undone.`
+      : 'Are you sure you want to delete this marker? This action cannot be undone.';
+    if (confirm(question)) {
       deleteMarker(callId, marker, modal);
     }
   });
@@ -1837,6 +1974,8 @@ function deleteMarker(callId, marker, modal) {
       markerGroups.removeLayer(marker);
       delete markers[callId];
       delete allMarkers[callId];
+      Object.keys(incidentAnchors).forEach(key => { if (incidentAnchors[key] == callId) delete incidentAnchors[key]; });
+      Object.keys(callAnchors).forEach(key => { if (callAnchors[key] == callId) delete callAnchors[key]; });
       modal.remove();
 
       // Show success notification
@@ -2236,6 +2375,8 @@ function handleMarkerVisibility(marker) {
 function playAudioForMarker(marker) {
     if (!isNewCallAudioMuted) {
         const callId = getCallIdFromMarker(marker);
+        // A later call joined this marker: its own audio plays (playIncidentAutoplay).
+        if (callId && !marker.shouldPlayAudio && allMarkers[callId].extraCalls) return;
         if (callId && wavesurfers[callId]) {
             wavesurfers[callId].play();
             const playPauseButton = document.querySelector(`.play-pause[data-call-id="${callId}"]`);
@@ -2403,6 +2544,8 @@ function clearMarkers() {
     
     // Clear allMarkers object as well
     Object.keys(allMarkers).forEach(key => delete allMarkers[key]);
+    Object.keys(incidentAnchors).forEach(key => delete incidentAnchors[key]);
+    Object.keys(callAnchors).forEach(key => delete callAnchors[key]);
 
     // Clear heatmap data if it exists
     if (heatmapLayer) {
@@ -2439,16 +2582,28 @@ function loadCalls(hours) {
             const validCalls = calls.filter(isValidCall);
             console.log(`[DEBUG] ${validCalls.length} valid calls after filtering`);
             
-            // Sort calls by timestamp (newest first)
-            validCalls.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
-            
-            // Add all markers to the map
-            console.log(`[DEBUG] Adding ${validCalls.length} markers to map...`);
-            validCalls.forEach(call => addMarker(call));
+            // One marker per incident: group its calls, oldest first. A call
+            // not in an incident (yet) stands alone.
+            const byIncident = new Map();
+            validCalls.forEach(call => {
+                const key = call.incident_id != null ? `incident-${call.incident_id}` : `call-${call.id}`;
+                if (!byIncident.has(key)) byIncident.set(key, []);
+                byIncident.get(key).push(call);
+            });
+            const incidents = Array.from(byIncident.values());
+            incidents.forEach(calls => calls.sort((a, b) => a.timestamp - b.timestamp || a.id - b.id));
+            // Newest activity first
+            incidents.sort((a, b) => b[b.length - 1].timestamp - a[a.length - 1].timestamp);
+
+            // The first call gets the marker; the rest are listed in its popup
+            console.log(`[DEBUG] Adding ${incidents.length} markers for ${validCalls.length} calls...`);
+            incidents.forEach(calls => {
+                if (addMarker(calls[0])) calls.slice(1).forEach(call => addCallToIncident(calls[0].id, call));
+            });
             console.log(`[DEBUG] Markers added. allMarkers count after adding: ${Object.keys(allMarkers).length}`);
             
-            // Get the newest 3 call IDs
-            newestCallIds = validCalls.slice(0, MAX_PULSING_MARKERS).map(call => call.id);
+            // The newest 3 markers pulse
+            newestCallIds = incidents.slice(0, MAX_PULSING_MARKERS).map(calls => calls[0].id);
             console.log(`[DEBUG] Newest call IDs: ${newestCallIds}`);
             
             // Apply pulsing effect to newest calls

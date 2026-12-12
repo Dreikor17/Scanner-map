@@ -117,6 +117,7 @@ const path = require('path');
 const bcrypt = require('bcryptjs');
 const { createStorage, isDbMode, buildKey } = require('./src/storage');
 const { runMigrations } = require('./src/db/migrations');
+const incidents = require('./src/incidents');
 const pageTones = require('./src/tones/pageTones');
 // Once an admin password is set the admin account exists (and guards Settings).
 const HAS_ADMIN_PASSWORD = !!(WEBSERVER_PASSWORD && String(WEBSERVER_PASSWORD).trim());
@@ -1297,6 +1298,8 @@ const db = new sqlite3.Database('./botdata.db', (err) => {
     });
   }
 });
+// The web server writes to this database too: wait for its lock, don't fail.
+db.configure('busyTimeout', 5000);
 
 // Load API keys (will be called from initialization)
 let apiKeys = [];
@@ -3192,6 +3195,8 @@ function handleNewAudio(audioData) {
 
         const transcriptionId = this.lastID; // Get the ID from the database insert
         logger.info(`Created transcription record ID ${transcriptionId} using storage path: ${storagePath}`);
+        // Who was talking: kept for linking a unit's later calls to an incident.
+        incidents.saveRadios(db, transcriptionId, { source, talkerAlias, srcList });
 
         // Only store an audio BLOB in SQLite for the legacy "db" storage mode.
         // File/object backends (local/s3/r2/b2/minio) keep audio out of the DB
@@ -3574,6 +3579,7 @@ function handleNewAudio(audioData) {
             .catch((storeErr) => {
               logger.error(`Error storing audio for ID ${transcriptionId} (${storage.type}, key ${storagePath}): ${storeErr.message}`);
               db.run('DELETE FROM transcriptions WHERE id = ?', [transcriptionId], () => {});
+              db.run('DELETE FROM call_radios WHERE transcription_id = ?', [transcriptionId], () => {});
               fs.unlink(tempPath, () => {});
             });
         }

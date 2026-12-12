@@ -52,6 +52,8 @@ Two Node processes run from one launcher and share one SQLite database: the **bo
 
 An AI model finds the address in each transcript: **Ollama** (free, runs on your own machine or another one on your network) or **OpenAI**.
 
+**Incidents.** Calls about the same place are shown as one marker. A call joins a marker when its address is within 200 m of it and the marker had a call in the last hour, on any channel; the marker's popup lists every call with its own audio, and a small number on the marker shows how many it holds. A call that could belong to two markers starts its own, because a wrong link is worse than a missing one. Moving or deleting a marker as admin acts on all of its calls.
+
 ---
 
 ## 🐳 Install with Docker (recommended)
@@ -160,6 +162,7 @@ Settings live in `.env` (written by the wizard; in Docker it's in the `scanner_d
 | `PUBLIC_DOMAIN` | Public URL for shared audio links; blank for local use |
 | `ENABLE_AUTH` | `false` = public map, `true` = login required to view it (see **Logins** below) |
 | `PAGE_TONES` | `cut` \| `quiet` \| `off`: what to do with pager tones before a page |
+| `INCIDENT_RADIUS_M` / `INCIDENT_QUIET_MINUTES` / `INCIDENT_MAX_HOURS` | When calls share a marker: how close (default 200 m), how recent the marker's last call (60 min), and the longest one marker can run (12 h) |
 
 ### Logins
 

@@ -16,6 +16,7 @@ const { applyBaseSecurity, apiLimiter, authLimiter } = require('./src/security/m
 const { createStorage, isDbMode, buildKey } = require('./src/storage');
 const { mountSetup } = require('./src/setup/routes');
 const { runMigrations } = require('./src/db/migrations');
+const incidents = require('./src/incidents');
 const { getPublicBaseUrl } = require('./src/utils/publicUrl');
 const geo = require('./src/geo/providers');
 
@@ -261,6 +262,8 @@ const db = new sqlite3.Database('./botdata.db', sqlite3.OPEN_READWRITE, (err) =>
     console.log('Connected to the SQLite database.');
   }
 });
+// The call processor writes to this database too: wait for its lock, don't fail.
+db.configure('busyTimeout', 5000);
 
 db.run(`ALTER TABLE transcriptions ADD COLUMN category TEXT`, err => {
   // Ignore error if column already exists
@@ -270,7 +273,7 @@ db.run(`ALTER TABLE transcriptions ADD COLUMN category TEXT`, err => {
 });
 
 // Ensure performance indexes + storage columns exist.
-runMigrations(db).catch((e) => console.error('[Webserver] migrations:', e.message));
+const schemaReady = runMigrations(db).catch((e) => console.error('[Webserver] migrations:', e.message));
 
 // Create authentication tables if authentication is enabled
 if (accountsEnabled) {
@@ -1112,28 +1115,33 @@ async function requireAdmin(req, res, next) {
   return res.status(403).json({ error: 'Admin privileges required' });
 }
 
-app.delete('/api/markers/:id', requireAdmin, (req, res) => {
+// A marker stands for every call of its incident (src/incidents.js), so
+// deleting or moving it applies to all of them.
+app.delete('/api/markers/:id', requireAdmin, async (req, res) => {
   const markerId = parseInt(req.params.id, 10);
 
   if (isNaN(markerId)) {
     return res.status(400).json({ error: 'Invalid marker ID' });
   }
 
-  db.run(
-    'DELETE FROM transcriptions WHERE id = ?',
-    [markerId],
-    function(err) {
-      if (err) {
-        console.error('Error deleting marker:', err);
-        return res.status(500).json({ error: 'Internal server error' });
-      }
-
-      res.json({ message: 'Marker deleted successfully' });
+  try {
+    const call = await dbGetP('SELECT incident_id FROM transcriptions WHERE id = ?', [markerId]);
+    let deletedCalls = 0;
+    if (call && call.incident_id) {
+      deletedCalls = await incidents.remove(db, call.incident_id);
+    } else if (call) {
+      await dbRunP('DELETE FROM call_radios WHERE transcription_id = ?', [markerId]);
+      await dbRunP('DELETE FROM transcriptions WHERE id = ?', [markerId]);
+      deletedCalls = 1;
     }
-  );
+    res.json({ message: 'Marker deleted successfully', deletedCalls });
+  } catch (err) {
+    console.error('Error deleting marker:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
-app.put('/api/markers/:id/location', requireAdmin, (req, res) => {
+app.put('/api/markers/:id/location', requireAdmin, async (req, res) => {
   const markerId = parseInt(req.params.id);
   const { lat, lon } = req.body;
 
@@ -1144,17 +1152,18 @@ app.put('/api/markers/:id/location', requireAdmin, (req, res) => {
     return res.status(400).json({ error: 'Coordinates out of range' });
   }
 
-  db.run(
-    'UPDATE transcriptions SET lat = ?, lon = ? WHERE id = ?',
-    [lat, lon, markerId],
-    function(err) {
-      if (err) {
-        console.error('Error updating marker location:', err);
-        return res.status(500).json({ error: 'Internal server error' });
-      }
-      res.json({ success: true });
+  try {
+    const call = await dbGetP('SELECT incident_id FROM transcriptions WHERE id = ?', [markerId]);
+    if (call && call.incident_id) {
+      await incidents.move(db, call.incident_id, lat, lon);
+    } else {
+      await dbRunP('UPDATE transcriptions SET lat = ?, lon = ? WHERE id = ?', [lat, lon, markerId]);
     }
-  );
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Error updating marker location:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
 app.get('/api/additional-transcriptions/:callId', (req, res) => {
@@ -1312,21 +1321,9 @@ io.on('connection', (socket) => {
 // --- Start Polling Logic --- 
 
 // State variables for polling
-let lastCallId = 0; // For map updates
 let lastLiveFeedCallId = 0; // For live feed updates
 
 // Initialization functions
-function initializeLastCallId() {
-  db.get('SELECT MAX(id) AS maxId FROM transcriptions', (err, row) => {
-    if (err) {
-      console.error('Error initializing lastCallId:', err.message);
-    } else {
-      lastCallId = row.maxId || 0;
-      console.log(`Initialized lastCallId (for map) to ${lastCallId}`);
-    }
-  });
-}
-
 function initializeLastLiveFeedCallId() {
   db.get('SELECT MAX(id) AS maxId FROM transcriptions', (err, row) => {
     if (err) {
@@ -1339,91 +1336,62 @@ function initializeLastLiveFeedCallId() {
 }
 
 
-// Polling function for MAP updates (requires lat/lon)
-function checkForNewCalls() {
-  db.all(
-    `
-    SELECT t.*, ${tgResolved('alpha_tag')} AS talk_group_name, ${tgResolved('tag')} AS talk_group_tag
-    FROM transcriptions t
-    WHERE t.id > ? 
-      AND t.lat IS NOT NULL
-      AND t.lon IS NOT NULL
-      AND t.lat BETWEEN -90 AND 90 
-      AND t.lon BETWEEN -180 AND 180
-    ORDER BY t.id ASC
-    LIMIT 10 -- Limit to prevent flooding
-    `,
-    [lastCallId],
-    async (err, rows) => {
-      if (err) {
-        console.error('Error checking for new map calls:', err.message);
-        return;
-      }
-      
-      let updatedLastId = lastCallId;
-      if (rows && rows.length > 0) {
-          for (const row of rows) {
-              if (row.id > updatedLastId) {
-                  updatedLastId = row.id; // Track highest ID fetched
-              }
+// Polling for MAP updates. The work queue is "located calls not in an incident
+// yet": each gets a category, is put in an incident (src/incidents.js) and is
+// announced to open maps. Going by that queue, not by call ID, also catches a
+// call whose address lookup finishes after a later call's.
+let mapPollBusy = false;
+const announcedCalls = new Set();
+// Older calls (history on first start, an undone purge) are grouped quietly.
+const ANNOUNCE_MAX_AGE_S = 30 * 60;
 
-              // --- Process Category --- 
-              if (!row.category && row.transcription) {
-                  try {
-                      const category = await generateShortSummary(row.transcription);
-                      if (category) {
-                          console.log(`Generated category for map call ID ${row.id}: "${category}"`);
-                          await new Promise((resolve, reject) => {
-                              db.run(
-                                  `UPDATE transcriptions SET category = ? WHERE id = ?`,
-                                  [category, row.id],
-                                  function(dbErr) {
-                                      if (dbErr) reject(dbErr);
-                                      else resolve();
-                                  }
-                              );
-                          });
-                          row.category = category;
-                      }
-                  } catch (categoryError) {
-                      console.error(`Error generating category for map call ID ${row.id}:`, categoryError);
-                  }
-              }
-              // --- End Category Processing ---
+async function checkForNewCalls() {
+  if (mapPollBusy) return;
+  mapPollBusy = true;
+  try {
+    await schemaReady;
+    await incidents.tidy(db);
+    const queue = await incidents.pending(db, 50);
+    for (const { id } of queue) {
+      try {
+        const row = await dbGetP(
+          `SELECT t.*, ${tgResolved('alpha_tag')} AS talk_group_name, ${tgResolved('tag')} AS talk_group_tag
+           FROM transcriptions t WHERE t.id = ?`,
+          [id]
+        );
+        if (!row || row.lat == null || row.lon == null) continue;
+        const recent = Date.now() / 1000 - row.timestamp <= ANNOUNCE_MAX_AGE_S;
 
-              // Timestamp from DB is now Unix seconds
-              // const numericTimestamp = Math.floor(new Date(row.timestamp).getTime() / 1000);
-              // if (isNaN(numericTimestamp)) {
-              //  console.error(`Invalid timestamp in polling (newCall): ${row.timestamp} for call ID ${row.id}`);
-              //  continue; // Skip this row
-              // }
-              // const processedRow = { ...row, timestamp: numericTimestamp };
-
-              // --- Emission Logic with Timeout --- 
-              if (row.transcription) {
-                   // Has transcription, emit immediately
-                  io.emit('newCall', row); // row.timestamp is already Unix seconds
-              } else {
-                  // No transcription yet, check age
-                  // row.timestamp is Unix seconds, multiply by 1000 for JS Date
-                  const callAgeMs = Date.now() - (row.timestamp * 1000);
-                  if (callAgeMs > 10000) { // 10 second timeout
-                      // Timeout exceeded, emit with placeholder
-                      const rowWithPlaceholder = { ...row, transcription: "[Transcription Pending...]" };
-                      io.emit('newCall', rowWithPlaceholder);
-                  } else {
-                      // Too new and no transcription, wait 
-                  }
-              }
-              // --- End Emission Logic ---
+        if (recent && !row.category && row.transcription) {
+          try {
+            const category = await generateShortSummary(row.transcription);
+            if (category) {
+              console.log(`Generated category for map call ID ${row.id}: "${category}"`);
+              await dbRunP(`UPDATE transcriptions SET category = ? WHERE id = ?`, [category, row.id]);
+              row.category = category;
+            }
+          } catch (categoryError) {
+            console.error(`Error generating category for map call ID ${row.id}:`, categoryError);
           }
-          // Update state variable *after* processing batch with highest ID *fetched*
-          if (updatedLastId > lastCallId) {
-              lastCallId = updatedLastId;
-          }
+        }
+
+        const link = await incidents.assign(db, row);
+        row.incident_id = link.incidentId;
+        row.link_reason = link.created ? null : 'place';
+
+        if (!recent || announcedCalls.has(row.id)) continue;
+        announcedCalls.add(row.id);
+        io.emit('newCall', row.transcription ? row : { ...row, transcription: '[Transcription Pending...]' });
+      } catch (rowErr) {
+        // Left in the queue: tried again on the next pass.
+        console.error(`Error handling new map call ID ${id}:`, rowErr.message);
       }
     }
-  );
+  } catch (err) {
+    console.error('Error checking for new map calls:', err.message);
+  } finally {
+    mapPollBusy = false;
+  }
 }
 
 // Polling function specifically for the LIVE FEED (no location check)
@@ -1502,8 +1470,8 @@ function checkForLiveFeedCalls() {
 }
 
 // Initialize last IDs and start polling intervals
-initializeLastCallId();
 initializeLastLiveFeedCallId();
+schemaReady.then(() => incidents.sweep(db)).catch((e) => console.error('[Webserver] incident sweep:', e.message));
 setInterval(checkForNewCalls, 2000); // Poll for map updates every 2s
 setInterval(checkForLiveFeedCalls, 2500); // Poll for live feed slightly offset, every 2.5s
 
