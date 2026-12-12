@@ -23,32 +23,31 @@ const config = {
   
   // Marker icons
   icons: {
-    // Define custom marker icons
+    // One pin shape for every call; its colour and symbol say which service it is.
+    // default: anything that is not police, fire or medical.
     default: {
-      iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-green.png',
-      shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/0.7.7/images/marker-shadow.png',
+      iconUrl: 'pin-other.svg',
       iconSize: [25, 41],
-      iconAnchor: [12, 41],
-      popupAnchor: [1, -34],
-      shadowSize: [41, 41]
+      iconAnchor: [12.5, 40],
+      popupAnchor: [0, -34]
     },
     pd: {
-      iconUrl: 'pd.png',
-      iconSize: [40, 23], // the picture is wide: a square box squashed the car
-      iconAnchor: [20, 23],
-      popupAnchor: [0, -23]
+      iconUrl: 'pin-police.svg',
+      iconSize: [25, 41],
+      iconAnchor: [12.5, 40],
+      popupAnchor: [0, -34]
     },
     fire: {
-      iconUrl: 'fire.png',
-      iconSize: [32, 32],
-      iconAnchor: [16, 32],
-      popupAnchor: [0, -32]
+      iconUrl: 'pin-fire.svg',
+      iconSize: [25, 41],
+      iconAnchor: [12.5, 40],
+      popupAnchor: [0, -34]
     },
     ems: {
-      iconUrl: 'ems.svg',
-      iconSize: [28, 28],
-      iconAnchor: [14, 28],
-      popupAnchor: [0, -28]
+      iconUrl: 'pin-ems.svg',
+      iconSize: [25, 41],
+      iconAnchor: [12.5, 40],
+      popupAnchor: [0, -34]
     }
   },
 

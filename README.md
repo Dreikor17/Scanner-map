@@ -56,7 +56,7 @@ An AI model finds the address in each transcript: **Ollama** (free, runs on your
 
 **Follow-ups.** On fire and EMS talkgroups, radio traffic from the units sent to an incident is listed in its marker too, although those calls carry no address. A unit is tied to the incident when it answers the page by name ("Engine 9 responding"), and its radio is then followed until it says it is done, goes quiet for 20 minutes or answers another page. Dispatchers are never followed, and law talkgroups are left out, because an officer moves from one call to the next. This needs a radio recorder that sends the radio ID with each call.
 
-**Marker icons.** A marker's icon follows the tag of the talkgroup of its first call: a tag that starts with "Law" gets the police car, "Fire" the fire truck and "EMS" the ambulance. Talkgroups with no such tag are matched by name, and anything left gets a plain pin. The rules are in `public/config.js` under `markerClassification`.
+**Marker icons.** A marker's icon follows the tag of the talkgroup of its first call: a tag that starts with "Law" gets the blue police pin (shield), "Fire" the red fire pin (flame) and "EMS" the green medical pin (cross). Talkgroups with no such tag are matched by name, and anything left gets the grey pin. The rules are in `public/config.js` under `markerClassification`.
 
 ---
 
