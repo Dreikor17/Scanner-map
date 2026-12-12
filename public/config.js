@@ -80,6 +80,11 @@ const config = {
       crash: ['COLLISION', 'MVC', 'CRASH'],
       ems: ['MEDICAL', 'INJURED', 'UNCONSCIOUS', 'CONSCIOUSNESS', 'BREATHING', 'PASSED OUT', 'OVERDOSE', 'CARDIAC', 'STROKE', 'SEIZURE']
     },
+    // When the category says nothing ("OTHER" or none), the call's own words:
+    // a fire call that says one of these gets the medical pin.
+    words: {
+      ems: ['MEDICAL INCIDENT', 'MEDICAL CALL', 'MEDICAL EMERGENCY', 'EMS CALL']
+    },
     // Used when the tag decides nothing: looks at talkgroup names.
     // Format: { type: [string match patterns] }
     police: [

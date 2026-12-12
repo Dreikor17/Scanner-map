@@ -2367,6 +2367,12 @@ function pinForCall(call) {
     const says = (kind) => (rules[kind] || []).some(word => word && category.includes(String(word).toUpperCase()));
     if (customIcons.crash && says('crash')) return customIcons.crash;
     if (customIcons.ems && icon === customIcons.fire && says('ems')) return customIcons.ems;
+    // A category that says nothing: the dispatcher's words ("Medical Incident").
+    if (customIcons.ems && icon === customIcons.fire && (!category || category === 'OTHER')) {
+        const text = String(call.transcription || '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ');
+        const words = (appConfig.markerClassification.words || {}).ems || [];
+        if (words.some(word => word && text.includes(String(word).toUpperCase()))) return customIcons.ems;
+    }
     return icon;
 }
 
