@@ -2532,103 +2532,80 @@ place-autocomplete-element::part(icon) {
 }
 /* --- END Live Feed Setup Modal Styles --- */
 
-/* --- RE-INSERTED: Live Feed Display Styles --- */
+/* --- Live Feed bar: the channels being listened to, then their latest calls --- */
 #live-feed-display {
-  position: fixed !important; /* Add !important */
-  /* NEW: Position at the bottom */
-  bottom: 10px !important; /* Add !important */
-  left: 50%;
-  transform: translateX(-50%);
-  /* END NEW */
-  width: 90%;
-  max-width: 500px;
-  max-height: 150px; /* Approx 5 lines */
-  background-color: rgba(0, 0, 0, 0.85);
-  color: var(--text-color);
-  border: 1px solid var(--border-color);
-  border-radius: 4px;
-  box-shadow: 0 0 15px rgba(0, 255, 0, 0.5);
-  z-index: 997 !important; /* Add !important (just in case) */
-  overflow: hidden; /* Prevent scrollbars */
-  /* No !important: the app hides the box while no talkgroup is picked for the live feed. */
-  display: flex;
-  flex-direction: column-reverse;
-  padding: 5px;
-  box-sizing: border-box;
-  pointer-events: none; /* Allow clicks to pass through to map */
-  transition: bottom 0.3s ease-in-out; /* For mobile positioning */
-}
-
-.live-feed-item { /* Style for individual live feed items */
-    padding: 4px 8px;
-    margin-bottom: 3px; /* Space between items */
-    font-family: 'Share Tech Mono', monospace;
-    font-size: 14px;
-    white-space: nowrap; /* Keep text on one line */
-    overflow: hidden; /* Hide overflowing text */
-    text-overflow: ellipsis; /* Keep ellipsis as default */
-    background-color: rgba(0, 20, 0, 0.7); /* Slight background */
-    border-radius: 3px;
-    opacity: 1;
-    transition: opacity 1.5s ease-out; /* Slower fade out */
-    border-left: 2px solid var(--primary-color); /* Indicator */
-    position: relative; /* Needed for absolute positioning of inner span if used */
+    position: fixed;
+    bottom: 28px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 92%;
+    max-width: 560px;
+    background-color: rgba(0, 0, 0, 0.9);
+    color: var(--text-color);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    box-shadow: 0 0 15px rgba(0, 255, 0, 0.5);
+    z-index: 997;
+    display: none; /* app.js shows it while a channel is picked */
+    flex-direction: column;
+    padding: 4px 6px;
     box-sizing: border-box;
+    font: 13px 'Share Tech Mono', monospace;
 }
-
-/* NEW: Inner span for scrolling content */
-.live-feed-item .scroll-content {
-    display: inline-block; /* Allows transform */
-    padding-right: 15px; /* Add space at the end before looping */
+.live-feed-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.live-feed-on {
+    flex: 0 0 auto;
+    padding: 0 5px;
+    border: 1px solid #ff3333;
+    border-radius: 3px;
+    color: #ff3333;
+    font-size: 11px;
+    line-height: 16px;
 }
-
-/* NEW: Class applied when scrolling is needed */
-.live-feed-item.scrolling .scroll-content {
-    text-overflow: clip; /* Remove ellipsis when scrolling */
-    animation: marquee-scroll 15s linear infinite; /* Adjust duration as needed */
-    will-change: transform;
+.live-feed-on.on-air { background: #ff3333; color: #000; }
+.live-feed-channels {
+    flex: 0 1 auto;
+    min-width: 0;
+    color: #00ccff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
-
-.live-feed-item.fading-out { /* Style for fading out items */
-    opacity: 0;
+.live-feed-status {
+    flex: 1 1 auto;
+    min-width: 0;
+    opacity: 0.8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
-
-.live-feed-item strong { /* Style for talkgroup name highlight */
-    color: #00ccff; /* Highlight talkgroup name */
-    margin-right: 5px;
+.live-feed-btn {
+    flex: 0 0 auto;
+    padding: 1px 6px;
+    background-color: var(--hover-color);
+    color: var(--text-color);
+    border: 1px solid var(--border-color);
+    border-radius: 3px;
+    font: 11px 'Share Tech Mono', monospace;
+    cursor: pointer;
 }
+.live-feed-btn:hover { background-color: var(--primary-color); color: var(--background-color); }
+.live-feed-btn[hidden] { display: none; }
+.live-feed-list { display: flex; flex-direction: column; max-height: 132px; overflow-y: auto; }
+.live-feed-list:not(:empty) { margin-top: 4px; padding-top: 3px; border-top: 1px solid rgba(0, 255, 0, 0.35); }
+.live-feed-item { display: flex; align-items: center; gap: 6px; padding: 2px 3px; white-space: nowrap; border-radius: 3px; }
+.live-feed-item.playing { background: rgba(0, 90, 0, 0.5); }
+.live-feed-item strong { flex: 0 0 auto; color: #00ccff; }
+.live-feed-time { flex: 0 0 auto; opacity: 0.8; }
+.live-feed-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.live-feed-intro { margin: 0 0 10px; font-size: 13px; line-height: 1.4; opacity: 0.9; }
 
-/* NEW: Marquee animation */
-@keyframes marquee-scroll {
-    0% {
-        transform: translateX(0%);
-    }
-    100% {
-        /* Calculate based on JS later, but start with a large enough value */
-        transform: translateX(-100%);
-    }
-}
-
-
-/* Mobile adjustment for live feed display position */
 @media screen and (max-width: 768px) {
-    #live-feed-display {
-        /* NEW: Position just above mobile control panel (180px height + 10px buffer) */
-        bottom: 190px !important; /* Add !important */
-        max-width: calc(100% - 20px); /* Adjust width for mobile */
-        max-height: 120px; /* Slightly shorter on mobile */
-    }
-    .live-feed-item {
-        font-size: 12px; /* Smaller font on mobile */
-    }
+    #live-feed-display { width: calc(100% - 16px); font-size: 12px; }
+    .live-feed-head { flex-wrap: wrap; row-gap: 3px; }
+    .live-feed-list { max-height: 104px; }
 }
-@media screen and (max-width: 480px) {
-    #live-feed-display {
-       /* NEW: Adjust if control panel height changes on very small screens */
-       bottom: 195px !important; /* Add !important - Give a little extra space if panel wraps */
-    }
-}
-/* --- END Live Feed Display Styles --- */
+/* --- END Live Feed bar --- */
 
 /* Apply themed styles to specific checkboxes */
 #enable-heatmap,

@@ -56,14 +56,16 @@ let globalVolumeLevel = 0.5; // Default to 50% volume
 let originalMuteStateBeforeModal = false;
 
 // --- Live Feed State Variables ---
-let liveFeedSelectedTalkgroups = new Set(); // Stores IDs of selected talkgroups
-// REMOVED: let isLiveFeedEnabled = false;
-let isLiveFeedAudioEnabled = false;
+let liveFeedSelectedTalkgroups = new Set(); // channels picked for the Live Feed (kept in this browser)
 let allLiveFeedTalkgroups = []; // Cache for the full talkgroup list
-const MAX_LIVE_FEED_ITEMS = 5;
-const LIVE_FEED_ITEM_DURATION = 15000; // 15 seconds in milliseconds
+const MAX_LIVE_FEED_ITEMS = 5; // lines kept in the Live Feed bar
 const LIVE_FEED_RETRY_INTERVAL = 3000; // 3 seconds for retry
-const MAX_LIVE_FEED_RETRIES = 5; // Max 5 retries (total 15 seconds)
+const MAX_LIVE_FEED_RETRIES = 5; // waiting for a call's words: 5 tries, 3 s apart
+const LIVE_FEED_STORAGE_KEY = 'scannerMap.liveFeedTalkgroups';
+const LIVE_FEED_MAX_QUEUE = 20; // on a busy channel the oldest waiting calls are dropped
+let liveFeedQueue = [];           // calls waiting to be played
+let liveFeedPlaying = null;       // { call, source } while a call plays
+let liveFeedSoundBlocked = false; // the browser holds sound until the page is clicked
 
 // Performance optimization variables
 let liveFeedSearchDebounceTimer = null;
@@ -1017,6 +1019,7 @@ function initializeSocketIO() {
 
     // Listener for map updates (Keep as is)
     socket.on('newCall', handleNewCall);
+    socket.on('newCall', refreshLiveFeedPins); // a Live Feed call that just got its pin
     
     // Restore direct Listener for live feed updates
     socket.on('liveFeedUpdate', handleLiveFeedUpdate); 
@@ -1500,23 +1503,10 @@ function addMarker(call, isNew = false) {
                 // Set initial state
                 liveFeedToggle.checked = liveFeedSelectedTalkgroups.has(talkgroupId);
 
-                // Add change listener
-                liveFeedToggle.addEventListener('change', function() {
-                    if (this.checked) {
-                        liveFeedSelectedTalkgroups.add(talkgroupId);
-                        console.log(`[LiveFeed Popup] Added TG ID ${talkgroupId}. Current set:`, liveFeedSelectedTalkgroups);
-                    } else {
-                        liveFeedSelectedTalkgroups.delete(talkgroupId);
-                        console.log(`[LiveFeed Popup] Removed TG ID ${talkgroupId}. Current set:`, liveFeedSelectedTalkgroups);
-                    }
-                    // Update main display visibility
-                    updateLiveFeedDisplayVisibility();
-                    // Update checkbox in modal if open
-                    updateLiveFeedModalCheckbox(talkgroupId, this.checked);
-                    // NEW: Update audio state based on selection
-                    isLiveFeedAudioEnabled = liveFeedSelectedTalkgroups.size > 0;
-                    console.log(`[LiveFeed] Audio state updated to: ${isLiveFeedAudioEnabled}`);
-                });
+                // One handler, however often the popup opens.
+                liveFeedToggle.onchange = function() {
+                    setLiveFeedChannel(talkgroupId, this.checked);
+                };
             }
             // ---- END NEW ----
         });
@@ -2589,6 +2579,12 @@ function setupCallControls() {
         muteCheckbox.addEventListener('change', function() {
             isNewCallAudioMuted = this.checked;
             console.log(`New call audio muted: ${isNewCallAudioMuted}`);
+            // The Live Feed goes quiet too (its lines still come in).
+            if (isNewCallAudioMuted) {
+                liveFeedQueue = [];
+                stopLiveFeedSound();
+            }
+            updateLiveFeedBar();
         });
     } else {
         console.error('Mute new calls checkbox not found');
@@ -4673,88 +4669,65 @@ function setGlobalVolume(volume) {
 }
 
 // NEW Handler for Live Feed Updates
-function handleLiveFeedUpdate(call) {
-    // OPTIMIZATION: Skip if nothing is selected/enabled
-    if (liveFeedSelectedTalkgroups.size === 0 && !isLiveFeedAudioEnabled) {
-        // console.log("[LiveFeed] No talkgroups selected and audio disabled. Skipping update.");
-        return; 
-    }
-    
-    // console.log("[LiveFeed] handleLiveFeedUpdate triggered for call ID:", call.id);
-    const incomingTgId = parseInt(call.talk_group_id, 10); 
+// --- Live Feed ---
+// Pick channels to listen to. Each new call on them, with a pin or not, is
+// listed in a bar at the bottom of the map and played, one call after another.
+// The picks are kept in this browser. "Mute New Calls" silences it too.
 
-    // Check if the talkgroup is selected
-    if (liveFeedSelectedTalkgroups.has(incomingTgId)) { 
-        // console.log(`[LiveFeed] Match found for TG ID ${incomingTgId}! Calling displayLiveFeedItem.`);
-        displayLiveFeedItem(call); // Display the item (handles audio internally)
-    } else {
-        // console.log(`[LiveFeed] Call TG ID ${incomingTgId} ignored. Selected: ${liveFeedSelectedTalkgroups.has(incomingTgId)}`);
-    }
+function handleLiveFeedUpdate(call) {
+    if (!liveFeedSelectedTalkgroups.has(parseInt(call.talk_group_id, 10))) return;
+    displayLiveFeedItem(call);
 }
 
-// NEW: Live Feed Setup and Helper Functions
-
 function setupLiveFeed() {
-    console.log("[LiveFeed] Setting up Live Feed UI and listeners...");
-
-    // Check each element individually
     liveFeedSetupBtn = document.getElementById('live-feed-setup-btn');
-    if (!liveFeedSetupBtn) console.error("[LiveFeed] Failed to find #live-feed-setup-btn");
-
     liveFeedModal = document.getElementById('live-feed-modal');
-    if (!liveFeedModal) console.error("[LiveFeed] Failed to find #live-feed-modal");
-
     liveFeedSearchInput = document.getElementById('live-feed-search');
-    if (!liveFeedSearchInput) console.error("[LiveFeed] Failed to find #live-feed-search");
-
     liveFeedTalkgroupListContainer = document.getElementById('live-feed-talkgroup-list');
-    if (!liveFeedTalkgroupListContainer) console.error("[LiveFeed] Failed to find #live-feed-talkgroup-list");
-
     liveFeedDisplayContainer = document.getElementById('live-feed-display');
-    if (!liveFeedDisplayContainer) console.error("[LiveFeed] Failed to find #live-feed-display");
-
-    // Check if ALL required elements were found
     if (!liveFeedSetupBtn || !liveFeedModal || !liveFeedSearchInput || !liveFeedTalkgroupListContainer || !liveFeedDisplayContainer) {
-        console.error("[LiveFeed] Initialization failed due to missing elements.");
-        return; // Stop setup if elements are missing
+        console.error('[LiveFeed] Initialization failed due to missing elements.');
+        return;
     }
+    liveFeedSetupBtn.addEventListener('click', openLiveFeedModal);
+    liveFeedSearchInput.addEventListener('input', handleLiveFeedSearch);
+    const stopAll = document.getElementById('live-feed-stop-all');
+    if (stopAll) stopAll.addEventListener('click', () => { stopLiveFeed(); populateLiveFeedTalkgroups(); });
 
-    console.log("[LiveFeed] All required elements found.");
+    // The bar: what is being listened to and what it is doing, then the latest calls.
+    liveFeedDisplayContainer.innerHTML = `
+        <div class="live-feed-head">
+            <span class="live-feed-on">LIVE</span>
+            <span class="live-feed-channels"></span>
+            <span class="live-feed-status"></span>
+            <button type="button" class="live-feed-btn live-feed-skip" hidden>Skip</button>
+            <button type="button" class="live-feed-btn live-feed-edit">Channels</button>
+            <button type="button" class="live-feed-btn live-feed-stop" title="Stop listening to every channel">Stop</button>
+        </div>
+        <div class="live-feed-list"></div>`;
+    liveFeedDisplayContainer.querySelector('.live-feed-edit').addEventListener('click', openLiveFeedModal);
+    liveFeedDisplayContainer.querySelector('.live-feed-stop').addEventListener('click', stopLiveFeed);
+    liveFeedDisplayContainer.querySelector('.live-feed-skip').addEventListener('click', skipLiveFeedCall);
 
-    // --- REMOVING DEBUG LOG ---
-    // console.log("[LiveFeed] Value of liveFeedSetupBtn before addEventListener:", liveFeedSetupBtn);
-    // --- END DEBUG LOG ---
+    // After a reload with saved channels, the browser plays nothing until the page is clicked.
+    document.addEventListener('pointerdown', () => {
+        if (liveFeedSelectedTalkgroups.size) unlockLiveFeedSound();
+    });
 
-    // Listener to open the modal
-    try { // Add try-catch for more detailed error
-        liveFeedSetupBtn.addEventListener('click', openLiveFeedModal);
-    } catch (error) {
-        console.error("[LiveFeed] Error adding event listener to liveFeedSetupBtn:", error);
-        console.error("[LiveFeed] liveFeedSetupBtn value at time of error:", liveFeedSetupBtn);
-    }
+    // The channels picked earlier in this browser.
+    try {
+        const saved = JSON.parse(localStorage.getItem(LIVE_FEED_STORAGE_KEY) || '[]');
+        if (Array.isArray(saved)) {
+            saved.map(Number).filter(Number.isInteger).forEach(id => liveFeedSelectedTalkgroups.add(id));
+        }
+    } catch (_) { /* nothing saved */ }
+    updateLiveFeedBar();
 
-    // Listeners within the modal
-    // --- REMOVING DEBUG LOG ---
-    // console.log("[LiveFeed] Value of liveFeedSearchInput before addEventListener:", liveFeedSearchInput);
-    // --- END DEBUG LOG ---
-    try { // Add try-catch for more detailed error
-        liveFeedSearchInput.addEventListener('input', handleLiveFeedSearch);
-    } catch (error) {
-        console.error("[LiveFeed] Error adding event listener to liveFeedSearchInput:", error);
-        console.error("[LiveFeed] liveFeedSearchInput value at time of error:", liveFeedSearchInput);
-    }
-
-
-    // Initial state setup
-    // REMOVED: liveFeedEnableCheckbox.checked = isLiveFeedEnabled;
-    updateLiveFeedDisplayVisibility(); // Use helper function for initial state
-
-    // Fetch all talkgroups for the modal (unchanged)
     fetch('/api/talkgroups')
         .then(response => response.json())
         .then(talkgroups => {
-            allLiveFeedTalkgroups = talkgroups; // Cache the list
-            console.log(`[LiveFeed] Fetched ${allLiveFeedTalkgroups.length} talkgroups.`);
+            allLiveFeedTalkgroups = talkgroups;
+            updateLiveFeedBar(); // names for the saved channels
         })
         .catch(error => {
             console.error('[LiveFeed] Error fetching talkgroups:', error);
@@ -4763,113 +4736,146 @@ function setupLiveFeed() {
 }
 
 function openLiveFeedModal() {
-    if (!liveFeedModal || !allLiveFeedTalkgroups) return;
-    console.log("[LiveFeed] Opening setup modal.");
+    if (!liveFeedModal) return;
     liveFeedModal.style.display = 'block';
-    populateLiveFeedTalkgroups(); // Populate with current selections
-    // Ensure display state is correct when opening modal
-    liveFeedDisplayContainer.style.display = liveFeedSelectedTalkgroups.size > 0 ? 'flex' : 'none'; 
+    populateLiveFeedTalkgroups();
 }
 
-// Placeholder for the globally accessible close function (defined in index.html)
-function closeLiveFeedModal() { 
+// Also called from the dialog's Close button (index.html).
+function closeLiveFeedModal() {
     const modal = document.getElementById('live-feed-modal');
-    if (modal) {
-        modal.style.display = 'none';
+    if (modal) modal.style.display = 'none';
+}
+
+// "FIRE-1 (Fire Dispatch) [system]" -> "FIRE-1"
+function liveFeedChannelName(talkgroupId) {
+    const tg = allLiveFeedTalkgroups.find(t => Number(t.id) === Number(talkgroupId));
+    return tg ? String(tg.name).replace(/\s*[(\[].*$/, '') || String(tg.name) : `TG ${talkgroupId}`;
+}
+
+// Listen to a channel or stop. Every checkbox for it (dialog, open popup) follows.
+function setLiveFeedChannel(talkgroupId, on) {
+    if (on) {
+        liveFeedSelectedTalkgroups.add(talkgroupId);
+        unlockLiveFeedSound(); // the click that picked it lets the browser play sound
+    } else {
+        liveFeedSelectedTalkgroups.delete(talkgroupId);
+        liveFeedQueue = liveFeedQueue.filter(call => parseInt(call.talk_group_id, 10) !== talkgroupId);
+        if (liveFeedPlaying && parseInt(liveFeedPlaying.call.talk_group_id, 10) === talkgroupId) skipLiveFeedCall();
     }
-    // Ensure display state is correct when closing modal
-    if (liveFeedDisplayContainer) { // Add check for safety
-       liveFeedDisplayContainer.style.display = liveFeedSelectedTalkgroups.size > 0 ? 'flex' : 'none'; 
-    }
+    saveLiveFeedChannels();
+    document.querySelectorAll(`#live-feed-tg-${talkgroupId}, .popup-live-feed-toggle[data-tg-id="${talkgroupId}"]`)
+        .forEach(box => { box.checked = on; });
+    updateLiveFeedBar();
+}
+
+function saveLiveFeedChannels() {
+    try {
+        if (liveFeedSelectedTalkgroups.size) {
+            localStorage.setItem(LIVE_FEED_STORAGE_KEY, JSON.stringify([...liveFeedSelectedTalkgroups]));
+        } else {
+            localStorage.removeItem(LIVE_FEED_STORAGE_KEY);
+        }
+    } catch (_) { /* private browsing: kept until the page closes */ }
+}
+
+function stopLiveFeed() {
+    liveFeedSelectedTalkgroups.clear();
+    saveLiveFeedChannels();
+    liveFeedQueue = [];
+    stopLiveFeedSound();
+    document.querySelectorAll('.popup-live-feed-toggle, #live-feed-talkgroup-list input[type="checkbox"]')
+        .forEach(box => { box.checked = false; });
+    if (liveFeedDisplayContainer) liveFeedDisplayContainer.querySelector('.live-feed-list').innerHTML = '';
+    updateLiveFeedBar();
+}
+
+// The bar shows while at least one channel is picked, and says what it is doing.
+function updateLiveFeedBar() {
+    if (!liveFeedDisplayContainer || !liveFeedDisplayContainer.querySelector('.live-feed-head')) return;
+    const ids = [...liveFeedSelectedTalkgroups];
+    liveFeedDisplayContainer.style.display = ids.length ? 'flex' : 'none';
+    if (!ids.length) return;
+
+    const names = ids.map(liveFeedChannelName);
+    const channels = liveFeedDisplayContainer.querySelector('.live-feed-channels');
+    channels.textContent = names.slice(0, 3).join(', ') + (names.length > 3 ? ` +${names.length - 3}` : '');
+    channels.title = names.join(', ');
+
+    let status;
+    if (isNewCallAudioMuted) status = 'muted: Mute New Calls is on';
+    else if (liveFeedSoundBlocked) status = 'click the map to turn the sound on';
+    else if (liveFeedPlaying) {
+        status = `playing ${liveFeedPlaying.call.talk_group_name || liveFeedChannelName(liveFeedPlaying.call.talk_group_id)}`;
+        if (liveFeedQueue.length) status += `, ${liveFeedQueue.length} waiting`;
+    } else status = 'waiting for a call';
+    liveFeedDisplayContainer.querySelector('.live-feed-status').textContent = status;
+    liveFeedDisplayContainer.querySelector('.live-feed-on').classList.toggle('on-air', !!liveFeedPlaying);
+    liveFeedDisplayContainer.querySelector('.live-feed-skip').hidden = !liveFeedPlaying;
+
+    const playingId = liveFeedPlaying ? String(liveFeedPlaying.call.id) : null;
+    liveFeedDisplayContainer.querySelectorAll('.live-feed-item').forEach(row => {
+        const isPlaying = row.dataset.callId === playingId;
+        row.classList.toggle('playing', isPlaying);
+        row.querySelector('.live-feed-play').textContent = isPlaying ? 'Stop' : 'Play';
+    });
+    refreshLiveFeedPins();
+}
+
+// A line gets a Show button once its call has a pin (placing can take a moment).
+function refreshLiveFeedPins() {
+    if (!liveFeedDisplayContainer) return;
+    liveFeedDisplayContainer.querySelectorAll('.live-feed-item').forEach(row => {
+        row.querySelector('.live-feed-show').hidden = callPinFor(Number(row.dataset.callId)) == null;
+    });
 }
 
 function populateLiveFeedTalkgroups() {
     if (!liveFeedTalkgroupListContainer) return;
-
-    // Show loading state
     liveFeedTalkgroupListContainer.innerHTML = '<div class="loading-placeholder">Loading talkgroups...</div>';
 
-    // Use requestAnimationFrame to ensure DOM updates happen after processing
     requestAnimationFrame(() => {
         const searchTerm = liveFeedSearchInput.value.toLowerCase();
-        
-        // Filter talkgroups based on search term
         const filteredTalkgroups = allLiveFeedTalkgroups.filter(tg =>
-            tg.name.toLowerCase().includes(searchTerm)
+            String(tg.name).toLowerCase().includes(searchTerm)
         );
-
         if (filteredTalkgroups.length === 0) {
             liveFeedTalkgroupListContainer.innerHTML = '<div class="loading-placeholder">No matching talkgroups found.</div>';
             return;
         }
 
-        // Separate selected and unselected talkgroups instead of sorting
-        const selectedTalkgroups = [];
-        const unselectedTalkgroups = [];
+        // The picked channels first.
+        const selectedTalkgroups = filteredTalkgroups.filter(tg => liveFeedSelectedTalkgroups.has(Number(tg.id)));
+        const unselectedTalkgroups = filteredTalkgroups.filter(tg => !liveFeedSelectedTalkgroups.has(Number(tg.id)));
+        selectedTalkgroups.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+        unselectedTalkgroups.sort((a, b) => String(a.name).localeCompare(String(b.name)));
 
-        filteredTalkgroups.forEach(tg => {
-            if (liveFeedSelectedTalkgroups.has(tg.id)) {
-                selectedTalkgroups.push(tg);
-            } else {
-                unselectedTalkgroups.push(tg);
-            }
-        });
-
-        // Sort each group alphabetically
-        selectedTalkgroups.sort((a, b) => a.name.localeCompare(b.name));
-        unselectedTalkgroups.sort((a, b) => a.name.localeCompare(b.name));
-
-        // Limit display for performance (prioritize selected talkgroups)
         const displaySelected = selectedTalkgroups.slice(0, MAX_TALKGROUPS_DISPLAY);
         const remainingSlots = MAX_TALKGROUPS_DISPLAY - displaySelected.length;
         const displayUnselected = unselectedTalkgroups.slice(0, Math.max(0, remainingSlots));
+        const row = (tg, checked) => `
+            <div class="live-feed-tg-item${checked ? ' selected' : ''}">
+                <input type="checkbox" id="live-feed-tg-${Number(tg.id)}" data-tg-id="${Number(tg.id)}"${checked ? ' checked' : ''}>
+                <label for="live-feed-tg-${Number(tg.id)}">${escapeText(tg.name)}</label>
+            </div>`;
 
-        // Build HTML with separate sections
         let html = '';
-        
-        // Selected talkgroups section
         if (displaySelected.length > 0) {
-            html += '<div class="live-feed-section-header">Selected Talkgroups</div>';
-            html += displaySelected.map(tg => `
-                <div class="live-feed-tg-item selected">
-                    <input type="checkbox"
-                           id="live-feed-tg-${tg.id}"
-                           data-tg-id="${tg.id}"
-                           checked>
-                    <label for="live-feed-tg-${tg.id}">${tg.name}</label>
-                </div>
-            `).join('');
+            html += '<div class="live-feed-section-header">Listening to</div>';
+            html += displaySelected.map(tg => row(tg, true)).join('');
         }
-
-        // Unselected talkgroups section
         if (displayUnselected.length > 0) {
-            if (displaySelected.length > 0) {
-                html += '<div class="live-feed-section-header">Available Talkgroups</div>';
-            }
-            html += displayUnselected.map(tg => `
-                <div class="live-feed-tg-item">
-                    <input type="checkbox"
-                           id="live-feed-tg-${tg.id}"
-                           data-tg-id="${tg.id}">
-                    <label for="live-feed-tg-${tg.id}">${tg.name}</label>
-                </div>
-            `).join('');
+            if (displaySelected.length > 0) html += '<div class="live-feed-section-header">Other channels</div>';
+            html += displayUnselected.map(tg => row(tg, false)).join('');
         }
-
-        // Show message if results were truncated
-        const totalFiltered = filteredTalkgroups.length;
         const totalDisplayed = displaySelected.length + displayUnselected.length;
-        if (totalFiltered > totalDisplayed) {
+        if (filteredTalkgroups.length > totalDisplayed) {
             html += `<div class="live-feed-truncated-message">
-                Showing ${totalDisplayed} of ${totalFiltered} talkgroups. 
+                Showing ${totalDisplayed} of ${filteredTalkgroups.length} talkgroups.
                 Use search to narrow results.
             </div>`;
         }
-
-        // Update DOM
         liveFeedTalkgroupListContainer.innerHTML = html;
-
-        // Add event listeners
         liveFeedTalkgroupListContainer.querySelectorAll('input[type="checkbox"]').forEach(checkbox => {
             checkbox.addEventListener('change', handleLiveFeedSelectionChange);
         });
@@ -4877,252 +4883,184 @@ function populateLiveFeedTalkgroups() {
 }
 
 function handleLiveFeedSearch() {
-    // Clear existing debounce timer
-    if (liveFeedSearchDebounceTimer) {
-        clearTimeout(liveFeedSearchDebounceTimer);
-    }
-    
-    // Show loading state immediately
+    if (liveFeedSearchDebounceTimer) clearTimeout(liveFeedSearchDebounceTimer);
     if (liveFeedTalkgroupListContainer) {
         liveFeedTalkgroupListContainer.innerHTML = '<div class="loading-placeholder">Searching...</div>';
     }
-    
-    // Set new debounce timer
-    liveFeedSearchDebounceTimer = setTimeout(() => {
-        populateLiveFeedTalkgroups();
-    }, LIVE_FEED_SEARCH_DEBOUNCE_DELAY);
+    liveFeedSearchDebounceTimer = setTimeout(populateLiveFeedTalkgroups, LIVE_FEED_SEARCH_DEBOUNCE_DELAY);
 }
 
 function handleLiveFeedSelectionChange(event) {
-    const checkbox = event.target;
-    const talkgroupId = parseInt(checkbox.dataset.tgId, 10);
-
-    if (checkbox.checked) {
-        liveFeedSelectedTalkgroups.add(talkgroupId);
-        console.log(`[LiveFeed] Added TG ID ${talkgroupId} to selection. Current set:`, liveFeedSelectedTalkgroups);
-    } else {
-        liveFeedSelectedTalkgroups.delete(talkgroupId);
-         console.log(`[LiveFeed] Removed TG ID ${talkgroupId} from selection. Current set:`, liveFeedSelectedTalkgroups);
-    }
-    
-    // NEW: Update display based on selection size
-    updateLiveFeedDisplayVisibility(); // Call the new visibility function
-
-    // NEW: Update audio state based on selection
-    isLiveFeedAudioEnabled = liveFeedSelectedTalkgroups.size > 0;
-    console.log(`[LiveFeed] Audio state updated to: ${isLiveFeedAudioEnabled}`);
-
-    /* // OLD Logic - replaced by updateLiveFeedDisplayVisibility()
-    if (liveFeedDisplayContainer) { // Add safety check
-        liveFeedDisplayContainer.style.display = liveFeedSelectedTalkgroups.size > 0 ? 'flex' : 'none';
-        // Optional: Clear display if no TGs are selected
-        if (liveFeedSelectedTalkgroups.size === 0) {
-            liveFeedDisplayContainer.innerHTML = '';
-        }
-    }
-    */
+    setLiveFeedChannel(parseInt(event.target.dataset.tgId, 10), event.target.checked);
 }
 
-// REMOVED function handleMasterEnableChange(event) { ... }
-
-function handleAudioEnableChange(event) { // (Unchanged)
-    isLiveFeedAudioEnabled = event.target.checked;
-    console.log(`[LiveFeed] Audio Enabled set to: ${isLiveFeedAudioEnabled}`);
-}
-
-// Ensure displayLiveFeedItem is defined before handleLiveFeedUpdate
+// A new call on a picked channel: a line at the top of the bar, and its sound in line.
 function displayLiveFeedItem(call) {
-    // MODIFIED: Removed check for isLiveFeedEnabled
-    if (!liveFeedDisplayContainer) return; 
+    if (!liveFeedDisplayContainer) return;
+    const list = liveFeedDisplayContainer.querySelector('.live-feed-list');
+    if (!list || list.querySelector(`[data-call-id="${Number(call.id)}"]`)) return;
 
-    const existingItem = liveFeedDisplayContainer.querySelector(`#live-feed-item-${call.id}`);
-    if (existingItem) {
-        // console.log(`[LiveFeed] Item ${call.id} already displayed. Skipping duplicate.`);
-        return; // Avoid adding duplicates if event fires rapidly
-    }
-
-    const newItem = document.createElement('div');
-    newItem.className = 'live-feed-item';
-    newItem.id = `live-feed-item-${call.id}`; // Assign an ID for easy targeting
-
-    // Wrap content in a span for measurement and scrolling
-    const contentSpan = document.createElement('span');
-    contentSpan.className = 'scroll-content';
-    // Initial content based on whether transcription is pending
     const tones = parsePageTones(call);
     const tonesOnly = !!(tones && tones.tonesOnly && !call.transcription);
-    const initialTranscription = (call.transcription && call.transcription !== "[Transcription Pending...]")
-                               ? call.transcription
-                               : (tonesOnly ? '' : "[Transcription Pending...]");
-    contentSpan.innerHTML = `<strong>${call.talk_group_name || 'Unknown TG'}</strong>: ${pageTonesBadge(call)} <span class="transcription-text">${initialTranscription}</span>`;
-    newItem.appendChild(contentSpan);
-
-    liveFeedDisplayContainer.prepend(newItem);
-
-    // Check for overflow AFTER adding to DOM and applying styles
-    requestAnimationFrame(() => {
-        const itemWidth = newItem.clientWidth;
-        const contentWidth = contentSpan.scrollWidth;
-        if (contentWidth > itemWidth) {
-            newItem.classList.add('scrolling');
-            const scrollSpeed = 50;
-            const duration = contentWidth / scrollSpeed;
-            contentSpan.style.animationDuration = `${Math.max(5, duration)}s`;
-        }
+    const pending = !call.transcription || call.transcription === '[Transcription Pending...]';
+    const row = document.createElement('div');
+    row.className = 'live-feed-item';
+    row.dataset.callId = String(Number(call.id));
+    row.innerHTML = `
+        <button type="button" class="live-feed-btn live-feed-play">Play</button>
+        <small class="live-feed-time" title="${escapeText(formatTimestamp(call.timestamp))}">${clockTime(call.timestamp)}</small>
+        <strong>${escapeText(call.talk_group_name || 'Unknown TG')}</strong>
+        <span class="live-feed-text">${pageTonesBadge(call)} <span class="transcription-text"></span></span>
+        <button type="button" class="live-feed-btn live-feed-show" hidden>Show</button>`;
+    setLiveFeedText(row, pending ? (tonesOnly ? '' : 'Transcribing...') : call.transcription);
+    row.querySelector('.live-feed-play').addEventListener('click', () => {
+        if (liveFeedPlaying && String(liveFeedPlaying.call.id) === row.dataset.callId) skipLiveFeedCall();
+        else playLiveFeedNow(call);
     });
+    row.querySelector('.live-feed-show').addEventListener('click', () => {
+        const pinId = callPinFor(Number(call.id));
+        if (pinId != null) showCallOnMap(pinId);
+    });
+    list.prepend(row);
+    while (list.children.length > MAX_LIVE_FEED_ITEMS) list.lastElementChild.remove();
 
-    while (liveFeedDisplayContainer.children.length > MAX_LIVE_FEED_ITEMS) {
-        liveFeedDisplayContainer.removeChild(liveFeedDisplayContainer.lastElementChild);
-    }
-
-    // Setup removal timer
-    const removalTimeoutId = setTimeout(() => {
-        newItem.classList.add('fading-out');
-        setTimeout(() => {
-            if (newItem.parentNode === liveFeedDisplayContainer) {
-                liveFeedDisplayContainer.removeChild(newItem);
-            }
-        }, 1500);
-    }, LIVE_FEED_ITEM_DURATION - 1500);
-
-    // Retry logic if transcription is pending
-    if (initialTranscription === "[Transcription Pending...]") {
-        attemptLiveFeedRetry(call.id, newItem, 0, removalTimeoutId);
-    }
-
-    // Live Audio Logic
+    if (pending && !tonesOnly) waitForLiveFeedText(call.id, row, 0);
     // A tones-only page is not played: there is nothing to hear but the tones.
-    if (isLiveFeedAudioEnabled && call.id && !tonesOnly && call.transcription !== "[Transcription Pending...]") {
-        // Only play audio if transcription is not pending initially
-        // console.log(`[LiveFeed] Attempting live audio for TG ${call.talk_group_id}, Call ${call.id}`);
-        playLiveAudio(call);
-    }
+    if (!tonesOnly) queueLiveFeedCall(call);
+    updateLiveFeedBar();
 }
 
-function attemptLiveFeedRetry(callId, itemElement, retryCount, removalTimeoutId) {
-    if (!itemElement || !itemElement.parentNode) {
-        // console.log(`[LiveFeed Retry] Item ${callId} no longer in DOM. Stopping retries.`);
-        return; // Item removed, stop retrying
-    }
-    if (retryCount >= MAX_LIVE_FEED_RETRIES) {
-        // console.log(`[LiveFeed Retry] Max retries reached for ${callId}.`);
-        return; // Max retries reached
-    }
+function setLiveFeedText(row, text) {
+    row.querySelector('.transcription-text').textContent = text;
+    row.querySelector('.live-feed-text').title = text;
+}
 
+// The words come a little after the sound: fill them in when they are there.
+function waitForLiveFeedText(callId, row, tries) {
+    if (tries >= MAX_LIVE_FEED_RETRIES || !row.isConnected) return;
     setTimeout(async () => {
-        // Double check item is still in DOM before fetch
-        if (!itemElement || !itemElement.parentNode) return;
-
+        if (!row.isConnected) return;
         try {
-            // console.log(`[LiveFeed Retry] Attempt ${retryCount + 1} for call ID ${callId}`);
-            const response = await fetch(`/api/call/${callId}/details`);
-            if (!response.ok) {
-                // console.warn(`[LiveFeed Retry] API error for ${callId}: ${response.status}`);
-                // Optionally retry on certain server errors, or just give up
-                if (response.status !== 404) { // Don't retry if call truly not found
-                    // Recursive call for next attempt
-                    attemptLiveFeedRetry(callId, itemElement, retryCount + 1, removalTimeoutId);
+            const response = await fetch(`/api/call/${Number(callId)}/details`);
+            if (response.status === 404) return;
+            if (response.ok) {
+                const details = await response.json();
+                if (details && details.transcription && details.transcription !== '[Transcription Pending...]') {
+                    setLiveFeedText(row, details.transcription);
+                    return;
                 }
-                return;
             }
-            const callDetails = await response.json();
-
-            // Check again if item is still in DOM after await
-            if (!itemElement || !itemElement.parentNode) return;
-
-            if (callDetails && callDetails.transcription && callDetails.transcription !== "[Transcription Pending...]") {
-                // console.log(`[LiveFeed Retry] SUCCESS for ${callId}. New transcription: ${callDetails.transcription}`);
-                const contentSpan = itemElement.querySelector('.scroll-content');
-                const transcriptionSpan = contentSpan ? contentSpan.querySelector('.transcription-text') : null;
-                if (transcriptionSpan) {
-                    transcriptionSpan.textContent = callDetails.transcription;
-                    // Re-evaluate scrolling if content changed
-                    requestAnimationFrame(() => {
-                        const itemWidth = itemElement.clientWidth;
-                        const newContentWidth = contentSpan.scrollWidth;
-                        if (newContentWidth > itemWidth && !itemElement.classList.contains('scrolling')) {
-                            itemElement.classList.add('scrolling');
-                            const scrollSpeed = 50;
-                            const duration = newContentWidth / scrollSpeed;
-                            contentSpan.style.animationDuration = `${Math.max(5, duration)}s`;
-                        } else if (newContentWidth <= itemWidth && itemElement.classList.contains('scrolling')) {
-                            itemElement.classList.remove('scrolling');
-                            contentSpan.style.animationDuration = '';
-                        }
-                    });
-                    // Play audio now that transcription is available, if it wasn't played before
-                    if (isLiveFeedAudioEnabled && callId) { 
-                        playLiveAudio(callDetails); // Pass full details in case playLiveAudio needs more than ID
-                    }
-                }
-            } else {
-                // Still pending, retry if not maxed out
-                // console.log(`[LiveFeed Retry] Still pending for ${callId}. Retrying...`);
-                attemptLiveFeedRetry(callId, itemElement, retryCount + 1, removalTimeoutId);
-            }
-        } catch (error) {
-            console.error(`[LiveFeed Retry] Fetch error for ${callId}:`, error);
-            // Potentially retry on network errors too
-            attemptLiveFeedRetry(callId, itemElement, retryCount + 1, removalTimeoutId);
-        }
+        } catch (_) { /* try again */ }
+        waitForLiveFeedText(callId, row, tries + 1);
     }, LIVE_FEED_RETRY_INTERVAL);
 }
 
-// playLiveAudio function (use window.audioContext)
-function playLiveAudio(call) {
-    // --- Ensure AudioContext exists --- 
+// --- Live Feed sound: one call at a time, through the volume slider ---
+
+function liveFeedAudioContext() {
     if (!window.audioContext) {
         try {
             const AudioContext = window.AudioContext || window.webkitAudioContext;
             window.audioContext = new AudioContext();
-            // Need to ensure GainNode is also ready if context was just created
-            initGlobalGainNode(); 
         } catch (e) {
-             console.error('Failed to create AudioContext:', e);
-             return; // Cannot proceed without context
+            console.error('Failed to create AudioContext:', e);
+            return null;
         }
     }
+    if (!window.globalGainNode) initGlobalGainNode();
+    return window.audioContext;
+}
 
-    // Resume if suspended
-    if (window.audioContext.state === 'suspended') { 
-        window.audioContext.resume().catch(e => console.warn('AudioContext resume failed:', e));
+// Called from a click: the browser lets a page play sound once it has been clicked.
+function unlockLiveFeedSound() {
+    const ctx = liveFeedAudioContext();
+    if (!ctx || ctx.state !== 'suspended') {
+        if (liveFeedSoundBlocked) { liveFeedSoundBlocked = false; updateLiveFeedBar(); }
+        return;
     }
-    
-    const audioUrl = `/audio/${call.id}`; // Corrected: Use call.id
-    
-    fetch(audioUrl)
-        .then(response => {
-            if (!response.ok) {
-                throw new Error(`HTTP error! status: ${response.status}`);
-            }
-            return response.arrayBuffer();
-        })
-        .then(arrayBuffer => {
-            if (!arrayBuffer || arrayBuffer.byteLength === 0) { 
-                 throw new Error("Received invalid audio data");
-            }
-            return window.audioContext.decodeAudioData(arrayBuffer); 
-        })
-        .then(audioBuffer => {
-            const source = window.audioContext.createBufferSource(); 
-            source.buffer = audioBuffer;
-            
-            if (window.globalGainNode) {
-                const destinationNode = window.globalGainNode;
-                // Force gain value to match global setting
-                destinationNode.gain.value = globalVolumeLevel;
-                
-                source.connect(destinationNode);
-                source.start(0);
-            } else {
-                // Fallback to connect directly to destination, but volume won't work
-                source.connect(window.audioContext.destination);
-                source.start(0);
-            }
-        })
-        .catch(error => {
-            console.error(`Error playing live audio for call ID ${call.id}:`, error);
-        });
+    ctx.resume().then(() => {
+        if (liveFeedSoundBlocked) { liveFeedSoundBlocked = false; updateLiveFeedBar(); }
+    }).catch(() => {});
+}
+
+function queueLiveFeedCall(call) {
+    if (isNewCallAudioMuted) return;
+    liveFeedQueue.push(call);
+    if (liveFeedQueue.length > LIVE_FEED_MAX_QUEUE) liveFeedQueue.shift();
+    if (!liveFeedPlaying) playNextLiveFeedCall();
+}
+
+function playNextLiveFeedCall() {
+    if (liveFeedPlaying) return;
+    const call = liveFeedQueue.shift();
+    if (call) startLiveFeedSound(call);
+    else updateLiveFeedBar();
+}
+
+// Play on a line: that call now, then the ones waiting.
+function playLiveFeedNow(call) {
+    unlockLiveFeedSound();
+    stopLiveFeedSound();
+    startLiveFeedSound(call);
+}
+
+function skipLiveFeedCall() {
+    stopLiveFeedSound();
+    playNextLiveFeedCall();
+}
+
+function stopLiveFeedSound() {
+    const playing = liveFeedPlaying;
+    liveFeedPlaying = null;
+    if (playing && playing.source) {
+        playing.source.onended = null;
+        try { playing.source.stop(); } catch (_) { /* already stopped */ }
+    }
+    updateLiveFeedBar();
+}
+
+async function startLiveFeedSound(call) {
+    const playing = { call, source: null };
+    liveFeedPlaying = playing;
+    updateLiveFeedBar();
+    try {
+        const ctx = liveFeedAudioContext();
+        if (!ctx) throw new Error('no audio');
+        if (ctx.state === 'suspended') {
+            // Without a click on the page first, this never finishes: give it a moment only.
+            await Promise.race([ctx.resume().catch(() => {}), new Promise(resolve => setTimeout(resolve, 300))]);
+        }
+        if (ctx.state !== 'running') {
+            liveFeedSoundBlocked = true;
+            throw new Error('the browser holds sound until the page is clicked');
+        }
+        liveFeedSoundBlocked = false;
+        const response = await fetch(`/audio/${Number(call.id)}`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const buffer = await ctx.decodeAudioData(await response.arrayBuffer());
+        if (liveFeedPlaying !== playing) return; // stopped or skipped meanwhile
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        if (window.globalGainNode) window.globalGainNode.gain.value = globalVolumeLevel;
+        source.connect(window.globalGainNode || ctx.destination);
+        source.onended = () => {
+            if (liveFeedPlaying !== playing) return;
+            liveFeedPlaying = null;
+            playNextLiveFeedCall();
+        };
+        playing.source = source;
+        source.start(0);
+    } catch (error) {
+        console.warn(`[LiveFeed] Call ${call.id} not played:`, error.message);
+        if (liveFeedPlaying !== playing) return;
+        liveFeedPlaying = null;
+        if (liveFeedSoundBlocked) {
+            liveFeedQueue = []; // nothing piles up while the sound is held; Play on a line still works
+            updateLiveFeedBar();
+            return;
+        }
+        playNextLiveFeedCall();
+    }
 }
 
 // NOTE: Removed empty stub re-definitions of setupGlobalVolumeControl() and
@@ -5285,23 +5223,6 @@ function setupVolumeControl() {
 // --- NEW Live Feed Helper Functions ---
 
 // Shows/hides the main live feed display area based on selections
-function updateLiveFeedDisplayVisibility() {
-    if (!liveFeedDisplayContainer) return;
-    liveFeedDisplayContainer.style.display = liveFeedSelectedTalkgroups.size > 0 ? 'flex' : 'none';
-    // Optional: Clear display if no TGs are selected and it's being hidden
-    if (liveFeedSelectedTalkgroups.size === 0) {
-        liveFeedDisplayContainer.innerHTML = '';
-    }
-}
-
-// Updates the corresponding checkbox in the Live Feed setup modal
-function updateLiveFeedModalCheckbox(talkgroupId, isSelected) {
-    const modalCheckbox = document.querySelector(`#live-feed-modal #live-feed-tg-${talkgroupId}`);
-    if (modalCheckbox) {
-        modalCheckbox.checked = isSelected;
-    }
-}
-
 // --- NEW: Scroll Handling Functions --- 
 function handleTalkgroupScroll() {
     const listElement = document.getElementById('talkgroup-list');

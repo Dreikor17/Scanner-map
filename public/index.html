@@ -196,71 +196,6 @@
       max-width: 150px; /* Shorter slider on mobile */
     }
 
-    /* --- Live Feed Display Styles --- */
-    #live-feed-display {
-      position: fixed;
-      bottom: 200px; /* Adjust based on control panel height, especially mobile */
-      left: 50%;
-      transform: translateX(-50%);
-      width: 90%;
-      max-width: 500px;
-      max-height: 150px; /* Approx 5 lines */
-      background-color: rgba(0, 0, 0, 0.85);
-      color: var(--text-color);
-      border: 1px solid var(--border-color);
-      border-radius: 4px;
-      box-shadow: 0 0 15px rgba(0, 255, 0, 0.5);
-      z-index: 997; /* Below control panel/modals, above map */
-      overflow: hidden; /* Prevent scrollbars */
-      display: flex;
-      flex-direction: column-reverse; /* Newest items appear at the bottom and push upwards */
-      padding: 5px;
-      box-sizing: border-box;
-      pointer-events: none; /* Allow clicks to pass through to map */
-      transition: bottom 0.3s ease-in-out; /* For mobile positioning */
-    }
-
-    .live-feed-item {
-      padding: 4px 8px;
-      margin-bottom: 3px; /* Space between items */
-      font-family: 'Share Tech Mono', monospace;
-      font-size: 14px;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      background-color: rgba(0, 20, 0, 0.7); /* Slight background */
-      border-radius: 3px;
-      opacity: 1;
-      transition: opacity 1.5s ease-out; /* Slower fade out */
-      border-left: 2px solid var(--primary-color); /* Indicator */
-    }
-
-    .live-feed-item.fading-out {
-      opacity: 0;
-    }
-
-    .live-feed-item strong {
-        color: #00ccff; /* Highlight talkgroup name */
-        margin-right: 5px;
-    }
-
-    /* Mobile adjustment for live feed display position */
-    @media screen and (max-width: 768px) {
-        #live-feed-display {
-            bottom: 190px; /* Position above the taller mobile control panel */
-            max-width: calc(100% - 20px); /* Adjust width for mobile */
-            max-height: 120px; /* Slightly shorter on mobile */
-        }
-        .live-feed-item {
-            font-size: 12px; /* Smaller font on mobile */
-        }
-    }
-    @media screen and (max-width: 480px) {
-        #live-feed-display {
-           bottom: 190px; /* May need further adjustment if control panel grows */
-        }
-    }
-    /* --- END Live Feed Display Styles --- */
 
     /* --- Live Feed Setup Modal Styles --- */
     .live-feed-modal-content {
@@ -665,21 +600,12 @@
   <!-- NEW: Live Feed Setup Modal -->
   <div id="live-feed-modal" class="modal">
       <div class="modal-content live-feed-modal-content">
-          <h2>Live Feed Setup</h2>
+          <h2>Live Feed</h2>
+          <p class="live-feed-intro">Pick channels to listen to. Each new call on them plays out loud, one after another, and shows in a bar at the bottom of the map, also calls that get no pin. Your picks stay in this browser. Mute New Calls silences it.</p>
 
           <div class="form-group">
               <label for="live-feed-search">Search Talkgroups:</label>
               <input type="text" id="live-feed-search" placeholder="Start typing..." />
-          </div>
-
-          <div class="live-feed-master-controls">
-              <!-- REMOVED AUDIO ENABLE CHECKBOX -->
-              <!--
-              <label>
-                  <input type="checkbox" id="live-feed-audio-enable" />
-                  Enable Live Audio
-              </label>
-              -->
           </div>
 
           <div id="live-feed-talkgroup-list">
@@ -687,6 +613,7 @@
           </div>
 
           <div class="modal-buttons">
+              <button type="button" id="live-feed-stop-all" class="cancel-btn">Stop listening</button>
               <button type="button" class="cancel-btn" onclick="closeLiveFeedModal()">Close</button>
           </div>
       </div>

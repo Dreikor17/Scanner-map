@@ -62,6 +62,8 @@ An AI model finds the address in each transcript: **Ollama** (free, runs on your
 
 **Search.** The search box filters the pins to the calls whose words, category, channel or address contain what you type. Under it, it lists the matching calls of the chosen time range, with a Play button, also the ones with no pin (no address in the call, or one that could not be found). It also matches the AI summary's words, so a word only the summary uses still finds its call, and a call named in the summary ticker opens on a click.
 
+**Live Feed.** Pick channels to listen to (the Live Feed button, or "Add to Live Feed" in a pin's popup). Each new call on them, also one that gets no pin, plays out loud, one call after another, and is listed in a bar at the bottom of the map with Play and, once it has a pin, Show. The bar says what it is doing (waiting, playing, how many are waiting) and has Channels and Stop buttons. The picks are kept in that browser. "Mute New Calls" silences the Live Feed too. A browser may hold the sound until the page is clicked once; the bar says so.
+
 ---
 
 ## 🐳 Install with Docker (recommended)
