@@ -1096,7 +1096,35 @@ app.get('/api/calls', (req, res) => {
         console.log(`Oldest call in result (Unix ts): ${rows[rows.length - 1].timestamp}`);
         console.log(`Newest call in result (Unix ts): ${rows[0].timestamp}`);
       }
-      res.json(rows); // Send rows directly as timestamps are already numeric
+
+      // Unit traffic linked to those incidents (src/incidents.js). These calls
+      // have no location of their own: the map lists them in the incident's popup.
+      db.all(
+        `
+        SELECT t.*, ${tgResolved('alpha_tag')} AS talk_group_name, ${tgResolved('tag')} AS talk_group_tag,
+               f.incident_id AS followup_incident, f.reason AS followup_reason
+        FROM incident_followups f
+        JOIN transcriptions t ON t.id = f.transcription_id
+        WHERE t.lat IS NULL AND t.incident_id IS NULL
+          AND f.incident_id IN (
+            SELECT incident_id FROM transcriptions
+            WHERE timestamp >= ? AND lat IS NOT NULL AND lon IS NOT NULL AND incident_id IS NOT NULL
+          )
+        ORDER BY t.timestamp DESC
+        `,
+        [sinceTimestampUnix],
+        (followErr, followups) => {
+          if (followErr) {
+            // The map still works without them.
+            console.error('Error fetching follow-up calls:', followErr.message);
+            return res.json(rows);
+          }
+          const linked = followups.map(({ followup_incident, followup_reason, ...call }) => (
+            { ...call, incident_id: followup_incident, link_reason: followup_reason }
+          ));
+          res.json(rows.concat(linked));
+        }
+      );
     }
   );
 });
@@ -1131,6 +1159,7 @@ app.delete('/api/markers/:id', requireAdmin, async (req, res) => {
       deletedCalls = await incidents.remove(db, call.incident_id);
     } else if (call) {
       await dbRunP('DELETE FROM call_radios WHERE transcription_id = ?', [markerId]);
+      await dbRunP('DELETE FROM incident_followups WHERE transcription_id = ?', [markerId]);
       await dbRunP('DELETE FROM transcriptions WHERE id = ?', [markerId]);
       deletedCalls = 1;
     }
@@ -1341,6 +1370,7 @@ function initializeLastLiveFeedCallId() {
 // announced to open maps. Going by that queue, not by call ID, also catches a
 // call whose address lookup finishes after a later call's.
 let mapPollBusy = false;
+let followTick = 0;
 const announcedCalls = new Set();
 // Older calls (history on first start, an undone purge) are grouped quietly.
 const ANNOUNCE_MAX_AGE_S = 30 * 60;
@@ -1385,6 +1415,24 @@ async function checkForNewCalls() {
       } catch (rowErr) {
         // Left in the queue: tried again on the next pass.
         console.error(`Error handling new map call ID ${id}:`, rowErr.message);
+      }
+    }
+
+    // Unit traffic for incidents (fire and EMS talkgroups). Every fifth pass
+    // is enough: these calls are linked up to a few minutes after they arrive.
+    followTick = (followTick + 1) % 5;
+    if (followTick === 0) {
+      const links = await incidents.follow(db);
+      for (const link of links) {
+        const row = await dbGetP(
+          `SELECT t.*, ${tgResolved('alpha_tag')} AS talk_group_name, ${tgResolved('tag')} AS talk_group_tag
+           FROM transcriptions t WHERE t.id = ?`,
+          [link.callId]
+        );
+        if (!row || announcedCalls.has(row.id)) continue;
+        if (Date.now() / 1000 - row.timestamp > ANNOUNCE_MAX_AGE_S) continue;
+        announcedCalls.add(row.id);
+        io.emit('newCall', { ...row, incident_id: link.incidentId, link_reason: link.reason });
       }
     }
   } catch (err) {

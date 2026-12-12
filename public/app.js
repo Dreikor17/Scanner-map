@@ -1044,10 +1044,12 @@ function handleNewCall(call) {
 
     // A call for an incident that is already on the map joins its marker.
     const anchorId = call.incident_id != null ? incidentAnchors[call.incident_id] : undefined;
-    if (anchorId !== undefined && markers[anchorId] && isValidCall(call)) {
+    if (anchorId !== undefined && markers[anchorId] && (isValidCall(call) || isFollowUp(call))) {
         handleIncidentUpdate(anchorId, call);
         return;
     }
+    // A follow-up has no place of its own: without its incident's marker there is nothing to show.
+    if (isFollowUp(call)) return;
 
     if (isValidCall(call)) {
         // Multiply Unix timestamp by 1000 for correct date comparison
@@ -1101,14 +1103,24 @@ function handleNewCall(call) {
 }
 
 
+// Unit traffic the server linked to an incident: a call with no place of its
+// own, from a unit sent there ('unit': it answered the page by name; 'radio':
+// the same radio, later).
+function isFollowUp(call) {
+    return !!call && call.incident_id != null && call.lat == null
+        && (call.link_reason === 'unit' || call.link_reason === 'radio');
+}
+
 // Add a later call of an incident to its marker's popup, in time order.
 function addCallToIncident(anchorId, call) {
     const marker = markers[anchorId];
     const entry = allMarkers[anchorId];
     if (!marker || !entry || !marker.incidentList) return null;
 
+    const followUp = isFollowUp(call);
     callAnchors[call.id] = anchorId;
     entry.extraCalls = (entry.extraCalls || 0) + 1;
+    if (followUp) entry.followUps = (entry.followUps || 0) + 1;
     // Search covers every call; the time filter goes by the latest one.
     entry.transcription += ' ' + String(call.transcription || '').toLowerCase();
     entry.timestamp = Math.max(entry.timestamp, call.timestamp);
@@ -1120,14 +1132,21 @@ function addCallToIncident(anchorId, call) {
         title.className = 'incident-calls-title';
         list.appendChild(title);
     }
-    title.textContent = `${entry.extraCalls} more call${entry.extraCalls === 1 ? '' : 's'} at this place`;
+    const here = entry.extraCalls - (entry.followUps || 0);
+    const parts = [];
+    if (here) parts.push(`${here} more call${here === 1 ? '' : 's'} at this place`);
+    if (entry.followUps) parts.push(`${entry.followUps} from its units`);
+    title.textContent = parts.join(' · ');
 
     const item = document.createElement('div');
-    item.className = 'incident-call';
+    item.className = 'incident-call' + (followUp ? ' incident-call-followup' : '');
     item.dataset.timestamp = call.timestamp;
+    const why = call.link_reason === 'unit'
+        ? 'Linked because the unit answered this incident\'s page by name'
+        : 'Linked because it comes from the radio of a unit on this incident';
     item.innerHTML = `
         <div class="incident-call-head">
-            <b>${call.talk_group_name || 'Unknown Talk Group'}</b>
+            <b>${call.talk_group_name || 'Unknown Talk Group'}${followUp ? ` <span class="incident-call-tag" title="${why}">unit</span>` : ''}</b>
             <small class="incident-call-time">${formatTimestamp(call.timestamp)}</small>
         </div>
         <div class="incident-call-text">${transcriptionWithTones(call, 'No transcription available.')}</div>
@@ -1473,7 +1492,9 @@ function showCorrectionModal(callId, marker) {
 
   // Handle delete
   document.getElementById('delete-marker').addEventListener('click', () => {
-    const callCount = 1 + ((allMarkers[callId] && allMarkers[callId].extraCalls) || 0);
+    // Calls from its units are only unlinked, not deleted: they are not counted.
+    const held = allMarkers[callId] || {};
+    const callCount = 1 + (held.extraCalls || 0) - (held.followUps || 0);
     const question = callCount > 1
       ? `This marker holds ${callCount} calls. Delete the marker and all ${callCount} calls? This action cannot be undone.`
       : 'Are you sure you want to delete this marker? This action cannot be undone.';
@@ -2568,8 +2589,11 @@ function loadCalls(hours) {
             // Reset newest call IDs
             newestCallIds = [];
             
+            // Calls from an incident's units have no place: they go into its popup below
+            const followUps = calls.filter(isFollowUp);
+
             // Filter for valid calls
-            const validCalls = calls.filter(isValidCall);
+            const validCalls = calls.filter(call => !isFollowUp(call)).filter(isValidCall);
             console.log(`[DEBUG] ${validCalls.length} valid calls after filtering`);
             
             // One marker per incident: group its calls, oldest first. A call
@@ -2589,6 +2613,10 @@ function loadCalls(hours) {
             console.log(`[DEBUG] Adding ${incidents.length} markers for ${validCalls.length} calls...`);
             incidents.forEach(calls => {
                 if (addMarker(calls[0])) calls.slice(1).forEach(call => addCallToIncident(calls[0].id, call));
+            });
+            followUps.forEach(call => {
+                const anchorId = incidentAnchors[call.incident_id];
+                if (anchorId !== undefined && !callAnchors[call.id]) addCallToIncident(anchorId, call);
             });
             console.log(`[DEBUG] Markers added. allMarkers count after adding: ${Object.keys(allMarkers).length}`);
             

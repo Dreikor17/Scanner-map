@@ -57,6 +57,23 @@ function runMigrations(db) {
      )`,
     `CREATE INDEX IF NOT EXISTS idx_call_radios_radio
        ON call_radios(radio_id)`,
+    // Unit traffic linked to an incident although it has no address. reason:
+    // 'unit' (the unit answered the page by name) or 'radio' (its radio was
+    // followed from there); ends: the unit said it was done; tie_ts: when the
+    // radio was tied to the incident.
+    `CREATE TABLE IF NOT EXISTS incident_followups (
+       transcription_id INTEGER PRIMARY KEY,
+       incident_id INTEGER NOT NULL,
+       radio_id TEXT NOT NULL,
+       ts INTEGER NOT NULL,
+       reason TEXT NOT NULL,
+       ends INTEGER NOT NULL DEFAULT 0,
+       tie_ts INTEGER
+     )`,
+    `CREATE INDEX IF NOT EXISTS idx_incident_followups_incident
+       ON incident_followups(incident_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_incident_followups_ts
+       ON incident_followups(ts)`,
 
     // ----- New columns for externalized audio storage (nullable, backwards compatible) -----
     // storage_key  : object key in the configured storage backend

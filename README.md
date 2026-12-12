@@ -54,6 +54,8 @@ An AI model finds the address in each transcript: **Ollama** (free, runs on your
 
 **Incidents.** Calls about the same place are shown as one marker. A call joins a marker when its address is within 200 m of it and the marker had a call in the last hour, on any channel; the marker's popup lists every call with its own audio, and a small number on the marker shows how many it holds. A call that could belong to two markers starts its own, because a wrong link is worse than a missing one. Moving or deleting a marker as admin acts on all of its calls.
 
+**Follow-ups.** On fire and EMS talkgroups, radio traffic from the units sent to an incident is listed in its marker too, although those calls carry no address. A unit is tied to the incident when it answers the page by name ("Engine 9 responding"), and its radio is then followed until it says it is done, goes quiet for 20 minutes or answers another page. Dispatchers are never followed, and law talkgroups are left out, because an officer moves from one call to the next. This needs a radio recorder that sends the radio ID with each call.
+
 **Marker icons.** A marker's icon follows the tag of the talkgroup of its first call: a tag that starts with "Law" gets the police car, "Fire" the fire truck and "EMS" the ambulance. Talkgroups with no such tag are matched by name, and anything left gets a plain pin. The rules are in `public/config.js` under `markerClassification`.
 
 ---
@@ -165,6 +167,7 @@ Settings live in `.env` (written by the wizard; in Docker it's in the `scanner_d
 | `ENABLE_AUTH` | `false` = public map, `true` = login required to view it (see **Logins** below) |
 | `PAGE_TONES` | `cut` \| `quiet` \| `off`: what to do with pager tones before a page |
 | `INCIDENT_RADIUS_M` / `INCIDENT_QUIET_MINUTES` / `INCIDENT_MAX_HOURS` | When calls share a marker: how close (default 200 m), how recent the marker's last call (60 min), and the longest one marker can run (12 h) |
+| `INCIDENT_FOLLOW_TAGS` / `INCIDENT_FOLLOW_QUIET_MINUTES` / `INCIDENT_DISPATCH_RADIOS` | Follow-ups: the talkgroup tags whose unit traffic is linked to incidents (default `Fire,EMS`; empty turns it off), how long a unit's radio is followed without a call (20 min), and radio IDs of dispatchers that are not recognised on their own |
 
 ### Logins
 

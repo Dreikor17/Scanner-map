@@ -9,12 +9,20 @@
  * for the call that started the incident), so less certain kinds of link can
  * be told apart later.
  *
- * Each call's radio IDs are saved too (call_radios). Nothing reads them yet:
- * they are what linking follow-up traffic by unit will need. They sit in their
- * own table so the map's "SELECT t.*" queries never send them to browsers.
+ * Follow-ups: on fire and EMS talkgroups, traffic from the units sent to an
+ * incident is linked to it as well, although it has no address. A unit is tied
+ * to the incident when it answers the page by name ('unit'), and its radio is
+ * then followed ('radio') until it is released, goes quiet, or answers another
+ * page. These links live in incident_followups, apart from the place links,
+ * so they can be dropped and rebuilt without touching the map's markers.
+ *
+ * Each call's radio IDs are saved in call_radios, in their own table so the
+ * map's "SELECT t.*" queries never send them to browsers.
  *
  * Every function takes an open sqlite3 Database (callback API).
  */
+
+const units = require('./units');
 
 const num = (value, fallback) => (Number(value) > 0 ? Number(value) : fallback);
 
@@ -27,6 +35,36 @@ const QUIET_S = num(process.env.INCIDENT_QUIET_MINUTES, 60) * 60;
 const MAX_S = num(process.env.INCIDENT_MAX_HOURS, 12) * 3600;
 // The same address geocodes to the same point; this allows for rounding.
 const SAME_SPOT_M = 25;
+
+// --- Follow-ups ---
+// Talkgroup tags whose unit traffic is followed (a tag that starts with one of
+// these). Empty turns follow-ups off. Law talkgroups are left out on purpose:
+// an officer moves from one call to the next, so following a radio mislinks.
+const FOLLOW_TAGS = String(process.env.INCIDENT_FOLLOW_TAGS === undefined ? 'Fire,EMS' : process.env.INCIDENT_FOLLOW_TAGS)
+  .split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+// A followed radio is dropped after this long without a call.
+const FOLLOW_QUIET_S = num(process.env.INCIDENT_FOLLOW_QUIET_MINUTES, 20) * 60;
+// ...and this long after it was tied to the incident, whatever happens.
+const FOLLOW_MAX_S = 90 * 60;
+// A unit answers its page within this long.
+const ANSWER_S = 20 * 60;
+// A call is looked at once its own address lookup has had time to finish, and
+// again on later passes until it is this old.
+const SETTLE_S = 20;
+const RETRY_S = 5 * 60;
+// The unit's first words ("Dispatch, Medic 5") often come just before the call
+// that ties it: those join too.
+const BACKFILL_S = 120;
+// Dispatchers are never followed. A radio counts as one when it makes located
+// calls, answers many different radios, has a dispatcher's name, or is listed.
+const DISPATCH_RADIOS = new Set(String(process.env.INCIDENT_DISPATCH_RADIOS || '').split(',').map((s) => s.trim()).filter(Boolean));
+const DISPATCH_ALIAS = /disp|dsp|console|pag(e|ing)\b/i;
+const DISPATCH_PARTNERS = 4;
+const DISPATCH_WINDOW_S = 2 * 3600;
+const DISPATCH_LOCATED_S = 7 * 86400;
+const REPLY_S = 15;
+// A unit saying it is done with the incident.
+const RELEASED = /\b(available|returning|in quarters|back in (service|quarters)|cancel\w*|clear(ed|ing)? (of|from|the)|off duty)\b/i;
 
 const run = (db, sql, params = []) => new Promise((resolve, reject) => {
   db.run(sql, params, function onRun(err) { if (err) reject(err); else resolve(this); });
@@ -121,6 +159,7 @@ async function refresh(db, incidentId) {
   );
   if (!calls.length) {
     await run(db, `DELETE FROM incidents WHERE id = ?`, [incidentId]);
+    await run(db, `DELETE FROM incident_followups WHERE incident_id = ?`, [incidentId]).catch(() => {});
     return null;
   }
   const first = calls[0];
@@ -172,6 +211,8 @@ async function remove(db, incidentId) {
   await run(db, `DELETE FROM call_radios WHERE transcription_id IN (SELECT id FROM transcriptions WHERE incident_id = ?)`, [incidentId]);
   const gone = await run(db, `DELETE FROM transcriptions WHERE incident_id = ?`, [incidentId]);
   await run(db, `DELETE FROM incidents WHERE id = ?`, [incidentId]);
+  // Its follow-ups are only unlinked: they are ordinary calls without it.
+  await run(db, `DELETE FROM incident_followups WHERE incident_id = ?`, [incidentId]).catch(() => {});
   return gone.changes;
 }
 
@@ -179,6 +220,226 @@ async function remove(db, incidentId) {
 async function sweep(db) {
   await run(db, `DELETE FROM incidents WHERE id NOT IN (SELECT incident_id FROM transcriptions WHERE incident_id IS NOT NULL)`);
   await run(db, `DELETE FROM call_radios WHERE transcription_id NOT IN (SELECT id FROM transcriptions)`);
+  await run(db, `DELETE FROM incident_followups
+                  WHERE incident_id NOT IN (SELECT id FROM incidents)
+                     OR transcription_id NOT IN (SELECT id FROM transcriptions)`).catch(() => {});
+}
+
+// ---------------------------------------------------------------------------
+// Follow-ups
+// ---------------------------------------------------------------------------
+
+let tagCache = { at: 0, map: null };
+let locatedCache = { bucket: null, ids: [] };
+
+/** Talkgroup tags, looked up the way the map does: the call's own system first. */
+async function talkgroupTags(db) {
+  if (tagCache.map && Date.now() - tagCache.at < 5 * 60 * 1000) return tagCache.map;
+  const rows = await all(db, `SELECT id, system, tag FROM talk_groups`);
+  const map = new Map();
+  for (const row of rows) {
+    const id = String(row.id);
+    map.set(`${id}|${row.system || ''}`, row.tag || '');
+    if (!map.has(`${id}|*`)) map.set(`${id}|*`, row.tag || '');
+  }
+  tagCache = { at: Date.now(), map };
+  return map;
+}
+
+function tagOf(tags, call) {
+  const id = String(call.talk_group_id);
+  const exact = tags.get(`${id}|${call.system || ''}`);
+  if (exact !== undefined) return exact;
+  const legacy = tags.get(`${id}|`);
+  return legacy !== undefined ? legacy : (tags.get(`${id}|*`) || '');
+}
+
+/** Is this call on a talkgroup whose unit traffic is followed? */
+function followed(tags, call) {
+  const tag = tagOf(tags, call).trim().toLowerCase();
+  return !!tag && FOLLOW_TAGS.some((word) => tag.startsWith(word));
+}
+
+/**
+ * Radios that dispatch rather than respond, as of `now`.
+ * calls: followed-talkgroup calls of the last DISPATCH_WINDOW_S, oldest first,
+ * each { talk_group_id, system, timestamp, radio_id }.
+ */
+async function dispatchers(db, now, calls) {
+  const found = new Set(DISPATCH_RADIOS);
+  // Whoever gives out addresses is a dispatcher. (Looked up every few minutes:
+  // it reads a week of located calls.)
+  const bucket = Math.floor(now / 300);
+  if (locatedCache.bucket !== bucket) {
+    const located = await all(
+      db,
+      `SELECT DISTINCT r.radio_id AS id FROM transcriptions t
+         JOIN call_radios r ON r.transcription_id = t.id
+        WHERE t.incident_id IS NOT NULL AND t.lat IS NOT NULL AND t.timestamp BETWEEN ? AND ?`,
+      [now - DISPATCH_LOCATED_S, now],
+    );
+    locatedCache = { bucket, ids: located.map((row) => String(row.id)) };
+  }
+  for (const id of locatedCache.ids) found.add(id);
+  // So is whoever talks back and forth with many different radios.
+  const last = new Map();
+  const partners = new Map();
+  const pair = (a, b) => {
+    if (!partners.has(a)) partners.set(a, new Set());
+    partners.get(a).add(b);
+  };
+  for (const call of calls) {
+    const key = `${call.talk_group_id}|${call.system || ''}`;
+    const prev = last.get(key);
+    if (prev && prev.radio_id !== call.radio_id && call.timestamp - prev.timestamp <= REPLY_S) {
+      pair(prev.radio_id, call.radio_id);
+      pair(call.radio_id, prev.radio_id);
+    }
+    last.set(key, call);
+  }
+  for (const [radio, others] of partners) if (others.size >= DISPATCH_PARTNERS) found.add(radio);
+  return found;
+}
+
+const unitCache = new Map();
+function unitsOf(call) {
+  const key = `${call.id}|${(call.transcription || '').length}`;
+  if (!unitCache.has(key)) {
+    if (unitCache.size > 5000) unitCache.clear();
+    unitCache.set(key, units.read(call.transcription));
+  }
+  return unitCache.get(key);
+}
+
+/**
+ * Link unit traffic to incidents. Meant to run every few seconds; `now` is
+ * Unix seconds (passed in so a saved day can be replayed).
+ * Returns the links made: [{ callId, incidentId, reason }].
+ */
+async function follow(db, now = Math.floor(Date.now() / 1000)) {
+  if (!FOLLOW_TAGS.length) return [];
+  const tags = await talkgroupTags(db);
+  const from = now - Math.max(DISPATCH_WINDOW_S, ANSWER_S + RETRY_S + FOLLOW_MAX_S);
+
+  // Place wins: a follow-up that got its own address is an ordinary map call.
+  await run(db, `DELETE FROM incident_followups
+                  WHERE ts >= ? AND transcription_id IN (SELECT id FROM transcriptions WHERE timestamp >= ? AND incident_id IS NOT NULL)`,
+  [from, from]);
+
+  // Only the followed talkgroups are read (the exact check, by system, is followed()).
+  const ids = new Set();
+  for (const [key, tag] of tags) {
+    const t = String(tag).trim().toLowerCase();
+    if (t && FOLLOW_TAGS.some((word) => t.startsWith(word))) ids.add(key.split('|')[0]);
+  }
+  if (!ids.size) return [];
+  const idList = Array.from(ids).filter((id) => /^-?\d+$/.test(id));
+  const onTalkgroups = idList.length && idList.length === ids.size && idList.length <= 500
+    ? `AND t.talk_group_id IN (${idList.join(',')})` : '';
+
+  const recent = (await all(
+    db,
+    `SELECT t.id, t.talk_group_id, t.system, t.timestamp, t.transcription, t.lat, t.incident_id,
+            r.radio_id, r.alias
+       FROM transcriptions t
+       LEFT JOIN call_radios r ON r.transcription_id = t.id AND r.seq = 0
+      WHERE t.timestamp BETWEEN ? AND ? ${onTalkgroups}
+      ORDER BY t.timestamp ASC, t.id ASC`,
+    [from, now],
+  )).filter((call) => followed(tags, call));
+  if (!recent.length) return [];
+  for (const call of recent) if (call.radio_id != null) call.radio_id = String(call.radio_id);
+
+  const dispatch = await dispatchers(db, now, recent.filter((c) => c.radio_id && c.timestamp >= now - DISPATCH_WINDOW_S));
+  const isDispatch = (call) => dispatch.has(call.radio_id) || DISPATCH_ALIAS.test(call.alias || '');
+
+  // A radio that turned out to be a dispatcher takes its links back.
+  const links = await all(db, `SELECT transcription_id, incident_id, radio_id, ts, reason, ends, tie_ts FROM incident_followups WHERE ts >= ? ORDER BY ts ASC`, [from]);
+  const byRadio = new Map();
+  const linked = new Set();
+  for (const link of links) {
+    if (dispatch.has(String(link.radio_id))) {
+      await run(db, `DELETE FROM incident_followups WHERE transcription_id = ?`, [link.transcription_id]);
+      continue;
+    }
+    linked.add(link.transcription_id);
+    if (!byRadio.has(link.radio_id)) byRadio.set(link.radio_id, []);
+    byRadio.get(link.radio_id).push(link);
+  }
+
+  // Pages: the located calls that started or joined incidents.
+  const pages = recent.filter((c) => c.incident_id != null && c.lat != null);
+  const made = [];
+
+  for (const call of recent) {
+    if (call.incident_id != null || call.lat != null || linked.has(call.id)) continue;
+    if (!call.radio_id || !call.transcription || !String(call.transcription).trim()) continue;
+    if (call.timestamp > now - SETTLE_S || call.timestamp < now - RETRY_S) continue;
+    if (isDispatch(call)) continue;
+
+    const said = unitsOf(call);
+    const mine = byRadio.get(call.radio_id) || [];
+    let link = null;
+
+    // 1. The unit answers a page: tied to that incident. Once it has said it
+    // is done there, only a newer page can tie it to the same incident again.
+    const doneAt = new Map();
+    for (const l of mine) if (l.ends && l.ts <= call.timestamp) doneAt.set(l.incident_id, l.ts);
+    const byIncident = new Map();
+    for (const page of pages) {
+      if (page.timestamp > call.timestamp || page.timestamp < call.timestamp - ANSWER_S) continue;
+      if (doneAt.has(page.incident_id) && page.timestamp <= doneAt.get(page.incident_id)) continue;
+      if (!byIncident.has(page.incident_id)) byIncident.set(page.incident_id, []);
+      for (const unit of unitsOf(page).units) byIncident.get(page.incident_id).push(unit);
+    }
+    const named = [];
+    const numbered = [];
+    for (const [incidentId, paged] of byIncident) {
+      const how = units.answers(paged, said, call.alias);
+      if (how === 'named') named.push(incidentId);
+      else if (how === 'number') numbered.push(incidentId);
+    }
+    // Two incidents it could be: neither.
+    const answer = named.length ? named : numbered;
+    if (answer.length === 1) link = { incidentId: answer[0], reason: 'unit', tie: call.timestamp };
+
+    // 2. Otherwise its radio is followed from its last link.
+    if (!link && !(named.length + numbered.length)) {
+      const before = mine.filter((l) => l.ts <= call.timestamp).pop();
+      if (before && !before.ends
+          && call.timestamp - before.ts <= FOLLOW_QUIET_S
+          && call.timestamp - (before.tie_ts || before.ts) <= FOLLOW_MAX_S) {
+        link = { incidentId: before.incident_id, reason: 'radio', tie: before.tie_ts || before.ts };
+      } else {
+        // ...or from the tie it is about to make ("Dispatch, Medic 5." ... "Medic 5 en route.").
+        const after = mine.find((l) => l.reason === 'unit' && l.ts > call.timestamp && l.ts - call.timestamp <= BACKFILL_S);
+        if (after) link = { incidentId: after.incident_id, reason: 'radio', tie: after.ts };
+      }
+    }
+    if (!link) continue;
+
+    const row = {
+      transcription_id: call.id,
+      incident_id: link.incidentId,
+      radio_id: call.radio_id,
+      ts: call.timestamp,
+      reason: link.reason,
+      ends: RELEASED.test(call.transcription) ? 1 : 0,
+      tie_ts: link.tie,
+    };
+    await run(
+      db,
+      `INSERT OR REPLACE INTO incident_followups (transcription_id, incident_id, radio_id, ts, reason, ends, tie_ts) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [row.transcription_id, row.incident_id, row.radio_id, row.ts, row.reason, row.ends, row.tie_ts],
+    );
+    linked.add(call.id);
+    if (!byRadio.has(call.radio_id)) byRadio.set(call.radio_id, []);
+    const list = byRadio.get(call.radio_id);
+    list.push(row);
+    list.sort((a, b) => a.ts - b.ts);
+    made.push({ callId: call.id, incidentId: link.incidentId, reason: link.reason });
+  }
+  return made;
 }
 
 /**
@@ -237,6 +498,7 @@ module.exports = {
   move,
   remove,
   sweep,
+  follow,
   radiosOf,
   saveRadios,
 };
