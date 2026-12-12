@@ -66,6 +66,8 @@ const LIVE_FEED_MAX_QUEUE = 20; // on a busy channel the oldest waiting calls ar
 let liveFeedQueue = [];           // calls waiting to be played
 let liveFeedPlaying = null;       // { call, source } while a call plays
 let liveFeedSoundBlocked = false; // the browser holds sound until the page is clicked
+let autoSound = null; // a call playing by itself (playCallByItself): { callId, source, marker, findButton, wavesurfer, timer }
+let notificationBuffer = null; // the new-call sound, decoded once
 
 // Performance optimization variables
 let liveFeedSearchDebounceTimer = null;
@@ -1159,6 +1161,8 @@ function addCallToIncident(anchorId, call) {
     const item = document.createElement('div');
     item.className = 'incident-call' + (followUp ? ' incident-call-followup' : '');
     item.dataset.timestamp = call.timestamp;
+    item.dataset.callId = String(call.id);
+    item.dataset.talkgroupId = String(parseInt(call.talk_group_id, 10));
     const why = call.link_reason === 'unit'
         ? 'Linked because the unit answered this incident\'s page by name'
         : 'Linked because it comes from the radio of a unit on this incident';
@@ -1183,6 +1187,8 @@ function addCallToIncident(anchorId, call) {
     audio.addEventListener('pause', () => { playButton.textContent = 'Play'; });
     audio.addEventListener('ended', () => { playButton.textContent = 'Play'; });
     playButton.addEventListener('click', () => {
+        // Playing by itself (it just came in): this stops it.
+        if (autoSound && autoSound.callId === String(call.id)) { stopAutoSound({ resumeLiveFeed: true }); return; }
         if (!audio.paused) { audio.pause(); return; }
         // One call at a time.
         list.querySelectorAll('audio').forEach(other => { if (other !== audio) other.pause(); });
@@ -1278,6 +1284,7 @@ function markerMatchesFilters(entry) {
 
 // Stop the marker's own call (its waveform) so two calls never play at once.
 function pauseMainCall(callId) {
+    stopAutoSound();
     if (!callId || !wavesurfers[callId] || !wavesurfers[callId].isPlaying()) return;
     wavesurfers[callId].pause();
     const button = document.querySelector(`.play-pause[data-call-id="${callId}"]`);
@@ -1289,12 +1296,15 @@ function playIncidentAutoplay(marker) {
     const audio = marker.incidentAutoplay;
     marker.incidentAutoplay = null;
     if (!audio || isNewCallAudioMuted) return;
+    const row = audio.closest('.incident-call');
+    if (!row) return;
+    // A call on a Live Feed channel is played by the Live Feed.
+    if (liveFeedSelectedTalkgroups.has(Number(row.dataset.talkgroupId))) return;
     // One call at a time: the newest one.
-    marker.incidentList.querySelectorAll('audio').forEach(other => { if (other !== audio) other.pause(); });
-    const anchorId = getCallIdFromMarker(marker);
-    pauseMainCall(anchorId);
-    (audio.closest('.incident-call') || audio).scrollIntoView({ block: 'nearest' });
-    audio.play().catch(() => {}); // browsers refuse sound before the first click
+    marker.incidentList.querySelectorAll('audio').forEach(other => other.pause());
+    pauseMainCall(getCallIdFromMarker(marker));
+    row.scrollIntoView({ block: 'nearest' });
+    playCallByItself(row.dataset.callId, { marker, findButton: () => row.querySelector('.incident-call-play') });
 }
 
 // A new call arrived for an incident that is already on the map.
@@ -1468,6 +1478,7 @@ function addMarker(call, isNew = false) {
         });
         
         // Rest of your function remains unchanged
+        marker.autoCall = { id: call.id, talk_group_id: call.talk_group_id };
         if (isNew) {
             marker.shouldPlayAudio = true;
             console.log(`Marker for callId ${call.id} flagged to play audio on popup open.`);
@@ -1477,11 +1488,8 @@ function addMarker(call, isNew = false) {
         marker.on('popupopen', function() {
             // console.log(`Popup opened for callId: ${call.id}`); // REMOVED THIS LOG
             // --- MODIFIED: Use call.id for audio URL ---
-            initWaveSurfer(call.id, `/audio/${call.id}`, wavesurfers, () => { // Pass main wavesurfers object
-                if (!isNewCallAudioMuted && this.shouldPlayAudio) {
-                    playWaveSurferAudio(call.id, wavesurfers, this);
-                }
-            });
+            initWaveSurfer(call.id, `/audio/${call.id}`, wavesurfers, null);
+            autoPlayMarker(this, call); // a new call plays once, the first time its popup opens
             playIncidentAutoplay(this);
             // The waveform and the list of later calls are in place now.
             requestAnimationFrame(() => fitPopup(this));
@@ -1513,6 +1521,7 @@ function addMarker(call, isNew = false) {
         
         // Handle popup close event
         marker.on('popupclose', function() {
+            if (autoSound && autoSound.marker === this) stopAutoSound({ resumeLiveFeed: true });
             if (wavesurfers[call.id]) {
                 wavesurfers[call.id].pause();
                 const playPauseButton = document.querySelector(`.play-pause[data-call-id="${call.id}"]`);
@@ -2500,19 +2509,21 @@ function handleMarkerVisibility(marker) {
     }
 }
 
+// Track New Calls brought the map here. Opening the popup plays the call
+// (popupopen); this covers a popup that was open already.
 function playAudioForMarker(marker) {
-    if (!isNewCallAudioMuted) {
-        const callId = getCallIdFromMarker(marker);
-        // A later call joined this marker: its own audio plays (playIncidentAutoplay).
-        if (callId && !marker.shouldPlayAudio && allMarkers[callId].extraCalls) return;
-        if (callId && wavesurfers[callId]) {
-            wavesurfers[callId].play();
-            const playPauseButton = document.querySelector(`.play-pause[data-call-id="${callId}"]`);
-            if (playPauseButton) {
-                playPauseButton.textContent = 'Pause';
-            }
-        }
-    }
+    if (!marker.isPopupOpen() || !marker.autoCall) return;
+    autoPlayMarker(marker, marker.autoCall);
+}
+
+// A new call plays once, the first time its popup opens.
+function autoPlayMarker(marker, call) {
+    if (!marker.shouldPlayAudio) return;
+    marker.shouldPlayAudio = false;
+    if (isNewCallAudioMuted) return;
+    // A call on a Live Feed channel is played by the Live Feed.
+    if (liveFeedSelectedTalkgroups.has(parseInt(call.talk_group_id, 10))) return;
+    playWaveSurferAudio(call.id, wavesurfers, marker);
 }
 
 function openMarkerPopup(marker) {
@@ -2583,6 +2594,7 @@ function setupCallControls() {
             if (isNewCallAudioMuted) {
                 liveFeedQueue = [];
                 stopLiveFeedSound();
+                stopAutoSound();
             }
             updateLiveFeedBar();
         });
@@ -2609,10 +2621,26 @@ function toggleNewCallAudioMute() {
 }
 
 function playNewCallSound() {
-    if (!isNewCallAudioMuted) {
-        const audio = new Audio(appConfig.audio.notificationSound);
-        audio.play().catch(error => console.error('Error playing notification sound:', error));
+    if (isNewCallAudioMuted) return;
+    const ctx = window.audioContext;
+    if (ctx && ctx.state === 'running') {
+        // Through the page's sound (on after the first tap), so phones play it too.
+        const play = (buffer) => {
+            const source = ctx.createBufferSource();
+            source.buffer = buffer;
+            source.connect(window.globalGainNode || ctx.destination);
+            source.start(0);
+        };
+        if (notificationBuffer) { play(notificationBuffer); return; }
+        fetch(appConfig.audio.notificationSound)
+            .then(response => response.arrayBuffer())
+            .then(data => ctx.decodeAudioData(data))
+            .then(buffer => { notificationBuffer = buffer; play(buffer); })
+            .catch(error => console.warn('Notification sound not played:', error.message));
+        return;
     }
+    const audio = new Audio(appConfig.audio.notificationSound);
+    audio.play().catch(() => {}); // held until the page is tapped once
 }
 
 function playAudio(audioId) {
@@ -3428,55 +3456,34 @@ function initWaveSurfer(callId, audioUrl, wavesurferStore, onReadyCallback, cont
             // ADD LOG 3
             console.log(`[initWaveSurfer - ${callId}] Adding click listener to button.`);
             newButton.addEventListener('click', function() {
-                // ADD LOG 4
-                console.log(`[Play Button Click - ${callId}] Clicked!`);
-                // ADD LOG 5
-                const instanceExists = !!wavesurferStore[callId];
-                console.log(`[Play Button Click - ${callId}] Instance in store? ${instanceExists}`, wavesurferStore[callId]);
-                
-                if (!instanceExists) {
-                    console.error(`[Play Button Click - ${callId}] CANNOT PLAY - Instance missing from store!`, wavesurferStore);
-                    return; // Stop if instance is missing
-                }
-
-                if (wavesurferStore[callId].isPlaying()) {
-                    wavesurferStore[callId].pause();
-                    this.textContent = 'Play';
-                } else {
-                    // Pause all other playing wavesurfers in the *same* store
-                    Object.keys(wavesurferStore).forEach(wsCallId => {
-                        if (wsCallId !== callId.toString() && wavesurferStore[wsCallId] && wavesurferStore[wsCallId].isPlaying()) {
-                            wavesurferStore[wsCallId].pause();
-                            const otherButton = document.querySelector(`.play-pause[data-call-id="${wsCallId}"]`);
-                            if (otherButton) otherButton.textContent = 'Play';
-                        }
-                    });
-
-                    // Resume audio context if needed before playing
-                    if (wavesurferStore[callId].backend && typeof wavesurferStore[callId].backend.getAudioContext === 'function') {
-                        const audioContext = wavesurferStore[callId].backend.getAudioContext();
-                        if (audioContext.state === 'suspended') {
-                            audioContext.resume().then(() => {
-                                console.log('[Audio] AudioContext resumed before playing wavesurfer audio');
-                                wavesurferStore[callId].play();
-                                this.textContent = 'Pause';
-                            }).catch(e => {
-                                console.error('[Audio] AudioContext resume failed:', e);
-                                // Try to play anyway
-                                wavesurferStore[callId].play();
-                                this.textContent = 'Pause';
-                            });
-                        } else {
-                            wavesurferStore[callId].play();
-                            this.textContent = 'Pause';
-                        }
-                    } else {
-                        wavesurferStore[callId].play();
-                        this.textContent = 'Pause';
+                const ws = wavesurferStore[callId];
+                if (!ws) return;
+                // Playing by itself (it just came in): this stops it.
+                if (autoSound && autoSound.callId === String(callId)) { stopAutoSound({ resumeLiveFeed: true, keepPlace: true }); return; }
+                if (ws.isPlaying()) { ws.pause(); return; }
+                stopAutoSound();
+                // One call at a time.
+                Object.keys(wavesurferStore).forEach(wsCallId => {
+                    if (wsCallId !== String(callId) && wavesurferStore[wsCallId] && wavesurferStore[wsCallId].isPlaying()) {
+                        wavesurferStore[wsCallId].pause();
                     }
+                });
+                document.querySelectorAll('.incident-call audio, #search-results audio').forEach(other => other.pause());
+                // The button changes when the sound really starts (the 'play' event below).
+                const started = ws.play();
+                if (started && typeof started.catch === 'function') {
+                    started.catch(error => console.warn(`Call ${callId} did not play:`, error.message));
                 }
             });
         }
+
+        // The button says what the player really does.
+        const setButtonText = (text) => {
+            const button = controlsContainer.querySelector(`.play-pause[data-call-id="${callId}"]`);
+            if (button) button.textContent = text;
+        };
+        wavesurferStore[callId].on('play', () => setButtonText('Pause'));
+        wavesurferStore[callId].on('pause', () => setButtonText('Play'));
 
         // WaveSurfer event listeners
         wavesurferStore[callId].on('ready', function() {
@@ -3520,50 +3527,108 @@ function initWaveSurfer(callId, audioUrl, wavesurferStore, onReadyCallback, cont
     }
 }
 
-// Modified to accept the specific wavesurfer store
+// A call that starts by itself (a new call, the history window's newest call):
+// through the page's sound, see playCallByItself.
 function playWaveSurferAudio(callId, wavesurferStore, marker = null) {
-    if (!wavesurferStore || !wavesurferStore[callId]) {
-        console.error(`WaveSurfer instance not found for callId ${callId} in the provided store.`);
-        return;
-    }
+    if (marker) marker.shouldPlayAudio = false;
+    const inModal = wavesurferStore === talkgroupModalWavesurfers;
+    playCallByItself(callId, {
+        marker,
+        findButton: () => document.querySelector(inModal
+            ? `#talkgroup-modal .play-pause[data-call-id="${callId}"]`
+            : `.leaflet-popup .play-pause[data-call-id="${callId}"]`),
+        wavesurfer: () => wavesurferStore[callId],
+    });
+}
+
+// --- Calls that start by themselves ---
+// A phone will not start an audio player nobody tapped, so a call that starts by
+// itself plays through the page's one sound channel (Web Audio), which the first
+// tap anywhere on the page switches on (unlockPageSound). Its Play button says
+// "Pause" only once the sound is going, and a tap on it stops the call.
+async function playCallByItself(callId, { marker = null, findButton = () => null, wavesurfer = () => null } = {}) {
+    stopAutoSound();
+    const sound = { callId: String(callId), source: null, marker, findButton, wavesurfer, timer: null };
+    autoSound = sound;
     try {
-        // Get the wavesurfer instance
-        const wsInstance = wavesurferStore[callId];
-        
-        // Ensure the volume is set correctly before playing
-        wsInstance.setVolume(globalVolumeLevel);
-        console.log(`[VOLUME] Set volume for wavesurfer ${callId} to ${globalVolumeLevel} before playing`);
-        
-        // Ensure audio context is running (required after user interaction)
-        if (wsInstance.backend && typeof wsInstance.backend.getAudioContext === 'function') {
-            const audioContext = wsInstance.backend.getAudioContext();
-            if (audioContext.state === 'suspended') {
-                audioContext.resume().then(() => {
-                    console.log('AudioContext resumed for playing');
-                    wsInstance.play();
-                }).catch(e => console.error('AudioContext resume failed:', e));
-            } else {
-                wsInstance.play();
-            }
-        } else {
-            wsInstance.play(); // Fallback if context check fails
+        const ctx = liveFeedAudioContext();
+        if (!ctx) throw new Error('no audio');
+        if (ctx.state !== 'running') {
+            // Without a tap on the page first this never finishes: a moment only.
+            await Promise.race([ctx.resume().catch(() => {}), new Promise(resolve => setTimeout(resolve, 300))]);
         }
-
-        const controlsContainer = document.querySelector(`.talkgroup-list-item[data-call-id="${callId}"], .custom-popup`); // Find the right container
-        if (controlsContainer) {
-            const playPauseButton = controlsContainer.querySelector(`.play-pause[data-call-id="${callId}"]`);
-            if (playPauseButton) {
-                playPauseButton.textContent = 'Pause';
-            }
+        if (ctx.state !== 'running') {
+            showSoundHint();
+            throw new Error('the page has not been tapped yet');
         }
-
-        if (marker) {
-            marker.shouldPlayAudio = false; // Mark as played if triggered from marker
-        }
-        console.log(`Audio played for callId: ${callId}`);
-    } catch (e) {
-        console.error(`Failed to play audio for callId ${callId}:`, e);
+        const response = await fetch(`/audio/${Number(callId)}`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const buffer = await ctx.decodeAudioData(await response.arrayBuffer());
+        if (autoSound !== sound) return; // stopped meanwhile
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        if (window.globalGainNode) window.globalGainNode.gain.value = globalVolumeLevel;
+        source.connect(window.globalGainNode || ctx.destination);
+        source.onended = () => { if (autoSound === sound) stopAutoSound({ resumeLiveFeed: true }); };
+        sound.source = source;
+        // One call at a time: a Live Feed call cut off here plays again afterwards.
+        if (liveFeedPlaying && liveFeedPlaying.call) liveFeedQueue.unshift(liveFeedPlaying.call);
+        stopLiveFeedSound();
+        const startedAt = ctx.currentTime;
+        source.start(0);
+        const button = findButton();
+        if (button) button.textContent = 'Pause';
+        // The waveform's cursor follows the sound.
+        sound.timer = setInterval(() => {
+            const ws = wavesurfer();
+            if (!ws) return;
+            try { ws.setTime(Math.min(buffer.duration, ctx.currentTime - startedAt)); } catch (_) { /* not loaded yet */ }
+        }, 100);
+    } catch (error) {
+        console.warn(`Call ${callId} did not play by itself:`, error.message);
+        if (autoSound === sound) stopAutoSound({ resumeLiveFeed: true });
     }
+}
+
+// resumeLiveFeed: the Live Feed goes on with the calls waiting (the call is over or was stopped).
+// keepPlace: Pause was tapped, so the waveform stays where the call stopped and Play goes on from there.
+function stopAutoSound({ resumeLiveFeed = false, keepPlace = false } = {}) {
+    const sound = autoSound;
+    if (!sound) return;
+    autoSound = null;
+    if (sound.timer) clearInterval(sound.timer);
+    if (sound.source) {
+        sound.source.onended = null;
+        try { sound.source.stop(); } catch (_) { /* already over */ }
+    }
+    const button = sound.findButton();
+    if (button) button.textContent = 'Play';
+    const ws = sound.wavesurfer();
+    if (ws && !keepPlace) { try { ws.setTime(0); } catch (_) { /* not loaded */ } }
+    if (resumeLiveFeed) playNextLiveFeedCall();
+}
+
+// The page has not been tapped yet, so nothing can play by itself.
+function showSoundHint() {
+    let hint = document.getElementById('sound-hint');
+    if (!hint) {
+        hint = document.createElement('div');
+        hint.id = 'sound-hint';
+        hint.textContent = 'Tap the map once to hear new calls.';
+        document.body.appendChild(hint);
+    }
+    // At the bottom of the map, clear of the popup: above the control panel and the Live Feed bar.
+    let edge = window.innerHeight - 36;
+    ['control-panel', 'live-feed-display'].forEach(id => {
+        const el = document.getElementById(id);
+        if (!el || getComputedStyle(el).display === 'none') return;
+        const box = el.getBoundingClientRect();
+        if (box.height && box.top > window.innerHeight / 2) edge = Math.min(edge, box.top);
+    });
+    hint.style.bottom = `${window.innerHeight - edge + 8}px`;
+    hint.hidden = false;
+    clearTimeout(hint.hideTimer);
+    hint.hideTimer = setTimeout(() => { hint.hidden = true; }, 10000);
 }
 
 // NEW: Event handler wrapper for the history button
@@ -4709,10 +4774,9 @@ function setupLiveFeed() {
     liveFeedDisplayContainer.querySelector('.live-feed-stop').addEventListener('click', stopLiveFeed);
     liveFeedDisplayContainer.querySelector('.live-feed-skip').addEventListener('click', skipLiveFeedCall);
 
-    // After a reload with saved channels, the browser plays nothing until the page is clicked.
-    document.addEventListener('pointerdown', () => {
-        if (liveFeedSelectedTalkgroups.size) unlockLiveFeedSound();
-    });
+    // Phone browsers play nothing by itself until the page has been tapped once:
+    // the first tap or key switches the page's sound on (new calls, Live Feed).
+    ['pointerdown', 'touchend', 'keydown'].forEach(type => document.addEventListener(type, unlockPageSound, true));
 
     // The channels picked earlier in this browser.
     try {
@@ -4757,7 +4821,7 @@ function liveFeedChannelName(talkgroupId) {
 function setLiveFeedChannel(talkgroupId, on) {
     if (on) {
         liveFeedSelectedTalkgroups.add(talkgroupId);
-        unlockLiveFeedSound(); // the click that picked it lets the browser play sound
+        unlockPageSound(); // the click that picked it lets the browser play sound
     } else {
         liveFeedSelectedTalkgroups.delete(talkgroupId);
         liveFeedQueue = liveFeedQueue.filter(call => parseInt(call.talk_group_id, 10) !== talkgroupId);
@@ -4808,7 +4872,8 @@ function updateLiveFeedBar() {
     else if (liveFeedPlaying) {
         status = `playing ${liveFeedPlaying.call.talk_group_name || liveFeedChannelName(liveFeedPlaying.call.talk_group_id)}`;
         if (liveFeedQueue.length) status += `, ${liveFeedQueue.length} waiting`;
-    } else status = 'waiting for a call';
+    } else if (liveFeedQueue.length) status = `${liveFeedQueue.length} waiting`;
+    else status = 'waiting for a call';
     liveFeedDisplayContainer.querySelector('.live-feed-status').textContent = status;
     liveFeedDisplayContainer.querySelector('.live-feed-on').classList.toggle('on-air', !!liveFeedPlaying);
     liveFeedDisplayContainer.querySelector('.live-feed-skip').hidden = !liveFeedPlaying;
@@ -4972,26 +5037,26 @@ function liveFeedAudioContext() {
 }
 
 // Called from a click: the browser lets a page play sound once it has been clicked.
-function unlockLiveFeedSound() {
+function unlockPageSound() {
     const ctx = liveFeedAudioContext();
-    if (!ctx || ctx.state !== 'suspended') {
+    const on = () => {
+        const hint = document.getElementById('sound-hint');
+        if (hint) hint.hidden = true;
         if (liveFeedSoundBlocked) { liveFeedSoundBlocked = false; updateLiveFeedBar(); }
-        return;
-    }
-    ctx.resume().then(() => {
-        if (liveFeedSoundBlocked) { liveFeedSoundBlocked = false; updateLiveFeedBar(); }
-    }).catch(() => {});
+    };
+    if (!ctx || ctx.state === 'running') { on(); return; }
+    ctx.resume().then(() => { if (ctx.state === 'running') on(); }).catch(() => {});
 }
 
 function queueLiveFeedCall(call) {
     if (isNewCallAudioMuted) return;
     liveFeedQueue.push(call);
     if (liveFeedQueue.length > LIVE_FEED_MAX_QUEUE) liveFeedQueue.shift();
-    if (!liveFeedPlaying) playNextLiveFeedCall();
+    if (!liveFeedPlaying && !autoSound) playNextLiveFeedCall(); // else it waits for that call to end
 }
 
 function playNextLiveFeedCall() {
-    if (liveFeedPlaying) return;
+    if (liveFeedPlaying || autoSound) return;
     const call = liveFeedQueue.shift();
     if (call) startLiveFeedSound(call);
     else updateLiveFeedBar();
@@ -4999,7 +5064,8 @@ function playNextLiveFeedCall() {
 
 // Play on a line: that call now, then the ones waiting.
 function playLiveFeedNow(call) {
-    unlockLiveFeedSound();
+    unlockPageSound();
+    stopAutoSound();
     stopLiveFeedSound();
     startLiveFeedSound(call);
 }

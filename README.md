@@ -64,6 +64,8 @@ An AI model finds the address in each transcript: **Ollama** (free, runs on your
 
 **Live Feed.** Pick channels to listen to (the Live Feed button, or "Add to Live Feed" in a pin's popup). Each new call on them, also one that gets no pin, plays out loud, one call after another, and is listed in a bar at the bottom of the map with Play and, once it has a pin, Show. The bar says what it is doing (waiting, playing, how many are waiting) and has Channels and Stop buttons. The picks are kept in that browser. "Mute New Calls" silences the Live Feed too. A browser may hold the sound until the page is clicked once; the bar says so.
 
+**Sound on phones.** Phones play nothing by itself until the page has been tapped once. After that first tap, a new call that Track New Calls brings up plays by itself, and so does a call that joins an incident whose popup is open. If a call comes in before the first tap, the map shows "Tap the map once to hear new calls." A Play button says "Pause" only while its call is really playing.
+
 ---
 
 ## 🐳 Install with Docker (recommended)
