@@ -67,6 +67,12 @@ const config = {
       fire: ['Fire'],
       ems: ['EMS']
     },
+    // Then the call's category. A category that contains one of these words
+    // turns a fire pin into the medical pin (fire and EMS often share a
+    // dispatch channel).
+    categories: {
+      ems: ['MEDICAL', 'INJURED', 'UNCONSCIOUS', 'CONSCIOUSNESS', 'BREATHING', 'PASSED OUT', 'OVERDOSE', 'CARDIAC', 'STROKE', 'SEIZURE']
+    },
     // Used when the tag decides nothing: looks at talkgroup names.
     // Format: { type: [string match patterns] }
     police: [

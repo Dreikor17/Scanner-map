@@ -817,7 +817,10 @@ function trackControlPanelHeight() {
         if (!h || h === last) return;
         last = h;
         document.documentElement.style.setProperty('--panel-h', `${h}px`);
-        if (map) map.invalidateSize();
+        if (map) {
+            map.invalidateSize();
+            measurePopupMargins(); // a popup that opens next stays clear of the bars
+        }
     }).observe(panel);
 }
 
@@ -1147,13 +1150,30 @@ function addCallToIncident(anchorId, call) {
     item.innerHTML = `
         <div class="incident-call-head">
             <b>${call.talk_group_name || 'Unknown Talk Group'}${followUp ? ` <span class="incident-call-tag" title="${why}">unit</span>` : ''}</b>
-            <small class="incident-call-time">${formatTimestamp(call.timestamp)}</small>
+            <small class="incident-call-time" title="${formatTimestamp(call.timestamp)}">${clockTime(call.timestamp)}</small>
         </div>
-        <div class="incident-call-text">${transcriptionWithTones(call, 'No transcription available.')}</div>
-        <audio controls preload="none" src="/audio/${call.id}"></audio>
+        <div class="incident-call-body">
+            <button type="button" class="incident-call-play">Play</button>
+            <div class="incident-call-text">${transcriptionWithTones(call, 'No transcription available.')}</div>
+        </div>
+        <audio preload="none" src="/audio/${call.id}"></audio>
     `;
+    // A small Play button instead of a full audio player keeps each row short.
     const audio = item.querySelector('audio');
-    audio.addEventListener('play', () => { audio.volume = Math.min(1, Math.max(0, globalVolumeLevel)); });
+    const playButton = item.querySelector('.incident-call-play');
+    audio.addEventListener('play', () => {
+        audio.volume = Math.min(1, Math.max(0, globalVolumeLevel));
+        playButton.textContent = 'Pause';
+    });
+    audio.addEventListener('pause', () => { playButton.textContent = 'Play'; });
+    audio.addEventListener('ended', () => { playButton.textContent = 'Play'; });
+    playButton.addEventListener('click', () => {
+        if (!audio.paused) { audio.pause(); return; }
+        // One call at a time.
+        list.querySelectorAll('audio').forEach(other => { if (other !== audio) other.pause(); });
+        pauseMainCall(anchorId);
+        audio.play().catch(() => {});
+    });
 
     const later = Array.from(list.querySelectorAll('.incident-call'))
         .find(other => Number(other.dataset.timestamp) > call.timestamp);
@@ -1167,9 +1187,70 @@ function addCallToIncident(anchorId, call) {
         marker.bindTooltip(count, { permanent: true, direction: 'right', offset: [-2, -34], className: 'incident-count', interactive: false });
     }
 
-    if (marker.isPopupOpen()) marker.getPopup().update();
+    if (marker.isPopupOpen()) fitPopup(marker);
     return item;
 }
+
+// Room kept free around an open popup when the map pans to show it. The bars
+// over the map (controls and ticker at the top on a computer, the ticker on a
+// phone) differ in height, so the top margin is measured, not fixed. The
+// bottom margin keeps the pin itself in view under the popup.
+const popupMarginTopLeft = L.point(10, 60);
+const popupMarginBottomRight = L.point(10, 44);
+
+function measurePopupMargins() {
+    const mapBox = document.getElementById('map').getBoundingClientRect();
+    // An element's box when it is shown over the map.
+    const boxOf = (id) => {
+        const el = document.getElementById(id);
+        const box = el && el.getBoundingClientRect();
+        return box && box.width && box.height && box.right > mapBox.left && box.bottom > mapBox.top ? box : null;
+    };
+    // Bars along the top edge (on a phone the control panel is at the bottom).
+    let top = mapBox.top;
+    for (const id of ['control-panel', 'summary-bar']) {
+        const box = boxOf(id);
+        if (box && box.top < mapBox.top + mapBox.height / 3) top = Math.max(top, box.bottom);
+    }
+    // Buttons that hang just under those bars (on a phone: Categories, My Location).
+    const barsEnd = top;
+    for (const id of ['sidebar-toggle-btn', 'location-control-container']) {
+        const box = boxOf(id);
+        if (box && box.top <= barsEnd + 12) top = Math.max(top, box.bottom);
+    }
+    // The category list down the left side on a computer.
+    let left = mapBox.left;
+    const side = boxOf('category-sidebar');
+    if (side && side.left <= mapBox.left + 20 && side.height > mapBox.height / 2) left = Math.max(left, side.right);
+    popupMarginTopLeft.x = Math.round(left - mapBox.left) + 8;
+    popupMarginTopLeft.y = Math.round(top - mapBox.top) + 8;
+    return map.getSize().y - popupMarginTopLeft.y - popupMarginBottomRight.y;
+}
+
+// Make an open popup fit between the bars and its pin: the list of later
+// calls gives up height first, then the whole popup scrolls. Then the map
+// pans so all of it shows.
+function fitPopup(marker) {
+    const popup = marker && marker.getPopup();
+    if (!popup || !marker.isPopupOpen()) return;
+    const room = measurePopupMargins();
+    const el = popup.getElement();
+    const list = marker.incidentList;
+    if (el && list && list.childElementCount) {
+        list.style.maxHeight = '';
+        const listMax = parseFloat(getComputedStyle(list).maxHeight) || 240;
+        const rest = el.offsetHeight - Math.min(list.scrollHeight, listMax);
+        list.style.maxHeight = `${Math.max(90, Math.min(listMax, room - rest))}px`;
+    }
+    // The content may be this tall: less the tip, margins and border.
+    popup.options.maxHeight = Math.max(160, room - 44);
+    popup.update();
+}
+
+window.addEventListener('resize', () => {
+    measurePopupMargins();
+    Object.values(markers).forEach(marker => { if (marker.isPopupOpen()) fitPopup(marker); });
+});
 
 // True when a marker passes the time, search and category filters.
 function markerMatchesFilters(entry) {
@@ -1180,6 +1261,14 @@ function markerMatchesFilters(entry) {
         && (!selectedCategory || entry.category === selectedCategory);
 }
 
+// Stop the marker's own call (its waveform) so two calls never play at once.
+function pauseMainCall(callId) {
+    if (!callId || !wavesurfers[callId] || !wavesurfers[callId].isPlaying()) return;
+    wavesurfers[callId].pause();
+    const button = document.querySelector(`.play-pause[data-call-id="${callId}"]`);
+    if (button) button.textContent = 'Play';
+}
+
 // Play the call that just joined an incident, once its popup is open.
 function playIncidentAutoplay(marker) {
     const audio = marker.incidentAutoplay;
@@ -1188,8 +1277,8 @@ function playIncidentAutoplay(marker) {
     // One call at a time: the newest one.
     marker.incidentList.querySelectorAll('audio').forEach(other => { if (other !== audio) other.pause(); });
     const anchorId = getCallIdFromMarker(marker);
-    if (anchorId && wavesurfers[anchorId] && wavesurfers[anchorId].isPlaying()) wavesurfers[anchorId].pause();
-    audio.scrollIntoView({ block: 'nearest' });
+    pauseMainCall(anchorId);
+    (audio.closest('.incident-call') || audio).scrollIntoView({ block: 'nearest' });
     audio.play().catch(() => {}); // browsers refuse sound before the first click
 }
 
@@ -1260,7 +1349,7 @@ function showNewCallBanner(talkGroup, category) {
 function addMarker(call, isNew = false) {
     console.log('Adding marker for call:', call);
     if (isValidCall(call)) {
-        const icon = getMarkerIcon(call.talk_group_name, call.talk_group_id, call.audio_file_path, call.talk_group_tag);
+        const icon = pinForCall(call);
         console.log('Icon assigned:', icon);
         const marker = L.marker([call.lat, call.lon], { icon: icon });
         
@@ -1356,9 +1445,12 @@ function addMarker(call, isNew = false) {
         popupContent.appendChild(incidentList);
         marker.incidentList = incidentList;
 
-        // Bind popup with content. Keep it clear of the ticker and buttons at
-        // the top when the map pans to show it.
-        marker.bindPopup(popupContent, { autoPanPaddingTopLeft: L.point(10, isMobile() ? 80 : 60) });
+        // Bind popup with content. When the map pans to show it, it stays clear
+        // of the bars over the map (fitPopup keeps these margins current).
+        marker.bindPopup(popupContent, {
+            autoPanPaddingTopLeft: popupMarginTopLeft,
+            autoPanPaddingBottomRight: popupMarginBottomRight,
+        });
         
         // Rest of your function remains unchanged
         if (isNew) {
@@ -1376,6 +1468,8 @@ function addMarker(call, isNew = false) {
                 }
             });
             playIncidentAutoplay(this);
+            // The waveform and the list of later calls are in place now.
+            requestAnimationFrame(() => fitPopup(this));
 
             const popupElement = this.getPopup().getElement();
 
@@ -2262,6 +2356,18 @@ function startMarkerRelocation(callId, originalMarker, modal) {
 }
 
 // Get Marker Icon Based on Call Data
+// The pin for a call: its talkgroup says which service, and its category can
+// say more (markerClassification.categories in config.js). Fire and EMS often
+// share a dispatch channel, so a medical call there gets the medical pin.
+function pinForCall(call) {
+    const icon = getMarkerIcon(call.talk_group_name, call.talk_group_id, call.audio_file_path, call.talk_group_tag);
+    const category = String(call.category || '').toUpperCase();
+    const rules = appConfig.markerClassification.categories || {};
+    const says = (kind) => (rules[kind] || []).some(word => word && category.includes(String(word).toUpperCase()));
+    if (customIcons.ems && icon === customIcons.fire && says('ems')) return customIcons.ems;
+    return icon;
+}
+
 function getMarkerIcon(talkGroupName, talkGroupId, audioFilePath, talkGroupTag) {
     console.log('getMarkerIcon input:', { talkGroupName, talkGroupId, audioFilePath, talkGroupTag });
 
@@ -2680,6 +2786,13 @@ function transcriptionWithTones(call, emptyText) {
     const text = call && call.transcription;
     if (text) return badge ? `${badge} ${text}` : text;
     return badge || emptyText;
+}
+
+// Just the time of day ("04:50 AM"), for the calls listed in a popup.
+function clockTime(timestamp) {
+    return new Date(timestamp * 1000).toLocaleString('en-US', {
+        timeZone: appConfig.map.timeZone, hour: '2-digit', minute: '2-digit', hour12: true,
+    });
 }
 
 function formatTimestamp(timestamp) {
