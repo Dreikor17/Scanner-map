@@ -912,14 +912,17 @@ function initMap() {
         referrerPolicy: 'strict-origin-when-cross-origin'
     });
 
-    const satelliteLabels = L.tileLayer(appConfig.mapStyles.satelliteLabelsLayer, {
-        attribution: '&copy; <a href="https://openstreetmap.org">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
-        maxZoom: appConfig.map.maxZoom,
-        crossOrigin: true,
-        referrerPolicy: 'strict-origin-when-cross-origin'
-    });
+    // Street names, then place names, over the picture (each optional in config.js).
+    const satelliteOverlays = [appConfig.mapStyles.satelliteLabelsLayer, appConfig.mapStyles.satellitePlacesLayer]
+        .filter(Boolean)
+        .map(url => L.tileLayer(url, {
+            attribution: 'Imagery and labels &copy; <a href="https://www.esri.com">Esri</a>',
+            maxZoom: appConfig.map.maxZoom,
+            crossOrigin: true,
+            referrerPolicy: 'strict-origin-when-cross-origin'
+        }));
 
-    satelliteLayer = L.layerGroup([satelliteBase, satelliteLabels]);
+    satelliteLayer = L.layerGroup([satelliteBase, ...satelliteOverlays]);
 
     dayLayer.addTo(map);
 

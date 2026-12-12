@@ -116,7 +116,9 @@ const config = {
   mapStyles: {
     dayLayer: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
     satelliteBaseLayer: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-    satelliteLabelsLayer: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}{r}.png'
+    // Street names and place names drawn over the satellite picture. Both need no key.
+    satelliteLabelsLayer: 'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
+    satellitePlacesLayer: 'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}'
   },
   
   // Animation settings (Changing this may break tracking new calls!)
