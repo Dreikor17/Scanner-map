@@ -362,8 +362,9 @@ function streetKey(street) {
   // The direction ("W Main St" is not "E Main St"), as its one- or two-letter form.
   let dir = '';
   const short = (w) => Object.keys(DIRECTIONS).find((k) => k === w || DIRECTIONS[k] === w);
-  while (words.length > 1 && DIR_WORDS.has(words[0])) dir = dir || short(words.shift());
-  while (words.length > 1 && DIR_WORDS.has(words[words.length - 1])) dir = dir || short(words.pop());
+  // Always take the word off ("S North Elm Ct" has two in a row); the first one is the direction.
+  while (words.length > 1 && DIR_WORDS.has(words[0])) { const d = short(words.shift()); dir = dir || d; }
+  while (words.length > 1 && DIR_WORDS.has(words[words.length - 1])) { const d = short(words.pop()); dir = dir || d; }
   return { name: words.join(''), suffix, route: '', dir };
 }
 
