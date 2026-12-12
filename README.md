@@ -60,6 +60,8 @@ An AI model finds the address in each transcript: **Ollama** (free, runs on your
 
 **Marker icons.** A marker's icon follows the tag of the talkgroup of its first call: a tag that starts with "Law" gets the blue police pin (shield), "Fire" the red fire pin (flame) and "EMS" the green medical pin (cross). Talkgroups with no such tag are matched by name, and anything left gets the grey pin. Fire and EMS often share a dispatch channel, so a call on a fire talkgroup whose category is medical ("Medical Emergency", "Breathing Problems"), or whose category is "Other" but whose dispatcher says "Medical Incident", gets the medical pin, and a vehicle crash ("Vehicle Collision", "MVC") gets the orange crash pin (car) on any talkgroup. The rules are in `public/config.js` under `markerClassification`.
 
+**Search.** The search box filters the pins to the calls whose words, category, channel or address contain what you type. Under it, it lists the matching calls of the chosen time range, with a Play button, also the ones with no pin (no address in the call, or one that could not be found). It also matches the AI summary's words, so a word only the summary uses still finds its call, and a call named in the summary ticker opens on a click.
+
 ---
 
 ## 🐳 Install with Docker (recommended)

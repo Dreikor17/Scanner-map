@@ -9,6 +9,10 @@ let currentMapMode = 'day'; // Possible values: 'day', 'night', 'satellite'
 let dayLayer, nightLayer, satelliteLayer; // Declare layers globally
 let socket; // Socket.IO
 let currentSearchTerm = ''; // Current search term
+let searchTimer = null; // the list under the search box (setupSearch)
+let searchRun = 0;
+let searchPanelDismissed = false;
+let summaryHighlights = []; // the AI summary's calls, from summary.json
 const wavesurfers = {}; // Store WaveSurfer instances
 let audioContext = null; // Initialize explicitly as null
 let heatmapLayer; // Heatmap layer
@@ -1065,6 +1069,13 @@ function handleNewCall(call) {
                 console.log('New marker added for call:', call.id);
                 const marker = markers[call.id];
                 if (marker) {
+                    // A search or category filter is on and this call is not part of it.
+                    const shown = markerMatchesFilters(allMarkers[call.id]);
+                    if (!shown) {
+                        markerGroups.removeLayer(marker);
+                        allMarkers[call.id].visible = false;
+                    }
+
                     // Show new call banner with talk group name and category
                     showNewCallBanner(call.talk_group_name || 'Unknown Talk Group', call.category || 'OTHER');
                     
@@ -1080,9 +1091,10 @@ function handleNewCall(call) {
                     
                     // Add pulsing to the new call
                     addPulsingEffectToMarker(call.id);
-                    
+                    if (!shown && marker.pulseMarker) map.removeLayer(marker.pulseMarker);
+
                     // Only animate to the new marker if tracking is enabled
-                    if (isTrackingNewCalls) {
+                    if (isTrackingNewCalls && shown) {
                         console.log(`[Track New Call] Tracking enabled. Enqueuing animation for call ID ${call.id}.`);
                         enqueueAnimation(marker, () => {
                             console.log(`[Track New Call] Animation completed. Calling handleMarkerVisibility for call ID ${call.id}.`);
@@ -1125,7 +1137,7 @@ function addCallToIncident(anchorId, call) {
     entry.extraCalls = (entry.extraCalls || 0) + 1;
     if (followUp) entry.followUps = (entry.followUps || 0) + 1;
     // Search covers every call; the time filter goes by the latest one.
-    entry.transcription += ' ' + String(call.transcription || '').toLowerCase();
+    entry.transcription += ' ' + [call.transcription, call.talk_group_name].filter(Boolean).join(' ').toLowerCase();
     entry.timestamp = Math.max(entry.timestamp, call.timestamp);
 
     const list = marker.incidentList;
@@ -1528,7 +1540,8 @@ function addMarker(call, isNew = false) {
         markers[call.id] = marker; // Corrected: use call.id
         allMarkers[call.id] = { 
             marker: marker, 
-            transcription: call.transcription.toLowerCase(), 
+            // What the search box looks in (lower case): the words, channel and address.
+            transcription: [call.transcription, call.talk_group_name, call.address].filter(Boolean).join(' ').toLowerCase(),
 			category: call.category ? call.category.toUpperCase() : 'OTHER', // Ensure uppercase for category matching
             timestamp: call.timestamp, // the latest call's, once more calls join
             startedAt: call.timestamp,
@@ -2843,16 +2856,272 @@ function formatTimestamp(timestamp) {
     }
 }
 
+// --- Search ---
+// The box filters the pins (applyFilters) and lists the calls it found under
+// itself, also the ones with no pin: calls with no address, ones the lookup
+// could not place, and calls the AI summary is about when only the summary
+// has the word.
 function setupSearch() {
     const searchInput = document.getElementById('search-input');
-    if (searchInput) {
-        searchInput.addEventListener('input', function(event) {
-            currentSearchTerm = event.target.value.trim().toLowerCase();
-            applyFilters();
-        });
-    } else {
+    if (!searchInput) {
         console.error('Search input element not found');
+        return;
     }
+    searchInput.addEventListener('input', function(event) {
+        const term = event.target.value.trim().toLowerCase();
+        if (term !== currentSearchTerm) searchPanelDismissed = false;
+        currentSearchTerm = term;
+        applyFilters();
+    });
+    searchInput.addEventListener('focus', () => {
+        const panel = document.getElementById('search-results');
+        if (panel && panel.dataset.term && panel.dataset.term === currentSearchTerm) {
+            searchPanelDismissed = false;
+            showSearchPanel();
+        }
+    });
+    searchInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') hideSearchPanel();
+    });
+    window.addEventListener('resize', placeSearchPanel);
+
+    // A call the summary names opens from the ticker.
+    const ticker = document.querySelector('.ticker');
+    if (ticker) {
+        ticker.addEventListener('click', (event) => {
+            const item = event.target.closest('[data-call-id]');
+            if (item) openSummaryCall(Number(item.dataset.callId));
+        });
+    }
+}
+
+// Runs after every filter change: a new word, time range or category.
+function scheduleCallSearch() {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(runCallSearch, 300);
+}
+
+function escapeText(value) {
+    return String(value ?? '').replace(/[&<>"']/g, ch => (
+        { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+    ));
+}
+
+// The summary's own words: "motorcycle crash" for a call that says "MBC".
+function summaryCallsMatching(term) {
+    if (term.length < 2) return [];
+    return summaryHighlights.filter(h => String(h.description || '').toLowerCase().includes(term));
+}
+
+async function fetchCallSearch(term, ids) {
+    const params = new URLSearchParams({ hours: String(timeRangeHours) });
+    if (term) params.set('q', term);
+    if (ids.length) params.set('ids', ids.join(','));
+    const response = await fetch(`/api/calls/search?${params}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response.json();
+}
+
+async function runCallSearch() {
+    const term = currentSearchTerm;
+    const run = ++searchRun;
+    if (term.length < 2) {
+        hideSearchPanel();
+        const panel = document.getElementById('search-results');
+        if (panel) panel.dataset.term = '';
+        return;
+    }
+    const fromSummary = summaryCallsMatching(term);
+    let data = null;
+    let failed = false;
+    try {
+        data = await fetchCallSearch(term, fromSummary.map(h => Number(h.id)));
+    } catch (err) {
+        console.error('Call search failed:', err);
+        failed = true;
+    }
+    if (run !== searchRun) return; // a newer search is on its way
+    const summaryText = new Map(fromSummary.map(h => [Number(h.id), h.description]));
+    renderSearchPanel({
+        term,
+        title: failed ? `Search failed. Try again.` : searchTitle(term, data),
+        calls: data ? data.calls : [],
+        more: data ? data.more : false,
+        summaryText,
+    });
+}
+
+function rangeWords() {
+    const h = timeRangeHours;
+    if (h < 1) return `${Math.round(h * 60)} minutes`;
+    if (h >= 48 && h % 24 === 0) return `${h / 24} days`;
+    return `${Math.round(h)} hour${Math.round(h) === 1 ? '' : 's'}`;
+}
+
+function searchTitle(term, data) {
+    const calls = data.calls;
+    if (!calls.length) return `No calls mention "${term}" in the last ${rangeWords()}.`;
+    const onMap = calls.filter(call => callPinFor(call.id) != null).length;
+    const count = `${calls.length}${data.more ? '+' : ''} call${calls.length === 1 && !data.more ? '' : 's'}`;
+    return `"${term}", last ${rangeWords()}: ${count}, ${onMap} on the map`;
+}
+
+// The pin a call is on: its own, or the incident pin it joined.
+function callPinFor(callId) {
+    const anchorId = markers[callId] ? callId : callAnchors[callId];
+    return anchorId != null && allMarkers[anchorId] ? anchorId : null;
+}
+
+function getSearchPanel() {
+    let panel = document.getElementById('search-results');
+    if (panel) return panel;
+    panel = document.createElement('div');
+    panel.id = 'search-results';
+    panel.hidden = true;
+    panel.innerHTML = `
+        <div class="search-results-head">
+            <span class="search-results-title"></span>
+            <button type="button" class="search-results-close" title="Hide the list. The search still filters the pins.">Hide</button>
+        </div>
+        <div class="search-results-list"></div>`;
+    panel.querySelector('.search-results-close').addEventListener('click', hideSearchPanel);
+    document.body.appendChild(panel);
+    return panel;
+}
+
+function renderSearchPanel({ term, title, calls, more, summaryText }) {
+    const panel = getSearchPanel();
+    panel.dataset.term = term;
+    panel.querySelector('.search-results-title').textContent = title;
+    const list = panel.querySelector('.search-results-list');
+    list.querySelectorAll('audio').forEach(audio => audio.pause());
+    list.innerHTML = '';
+
+    calls.forEach(call => {
+        const pinId = callPinFor(call.id);
+        const visible = pinId != null && allMarkers[pinId].visible;
+        const where = pinId == null
+            ? `<span class="search-result-where" title="This call has no place on the map: no address in it, or one that could not be found.">no pin</span>`
+            : visible
+                ? `<button type="button" class="search-result-show">Show</button>`
+                : `<span class="search-result-where" title="On the map, but the category filter hides it.">filtered</span>`;
+        const summary = summaryText.get(Number(call.id));
+        const badge = pageTonesBadge(call);
+        const text = call.transcription ? escapeText(call.transcription) : '';
+        const item = document.createElement('div');
+        item.className = 'search-result';
+        item.innerHTML = `
+            <div class="search-result-head">
+                <b>${escapeText(call.talk_group_name || 'Unknown Talk Group')}</b>
+                ${where}
+                <small title="${escapeText(formatTimestamp(call.timestamp))}">${clockTime(call.timestamp)}</small>
+            </div>
+            ${summary ? `<div class="search-result-summary">Summary: ${escapeText(summary)}</div>` : ''}
+            <div class="search-result-body">
+                <button type="button" class="incident-call-play">Play</button>
+                <div class="search-result-text">${[badge, text].filter(Boolean).join(' ') || 'No transcription available.'}</div>
+            </div>
+            <audio preload="none" src="/audio/${Number(call.id)}"></audio>`;
+        const audio = item.querySelector('audio');
+        const play = item.querySelector('.incident-call-play');
+        audio.addEventListener('play', () => {
+            audio.volume = Math.min(1, Math.max(0, globalVolumeLevel));
+            play.textContent = 'Pause';
+        });
+        audio.addEventListener('pause', () => { play.textContent = 'Play'; });
+        audio.addEventListener('ended', () => { play.textContent = 'Play'; });
+        play.addEventListener('click', () => {
+            if (!audio.paused) { audio.pause(); return; }
+            // One call at a time.
+            document.querySelectorAll('#search-results audio, .incident-call audio').forEach(other => {
+                if (other !== audio) other.pause();
+            });
+            Object.keys(wavesurfers).forEach(pauseMainCall);
+            audio.play().catch(() => {});
+        });
+        const show = item.querySelector('.search-result-show');
+        if (show) show.addEventListener('click', () => showCallOnMap(pinId));
+        list.appendChild(item);
+    });
+    if (more) {
+        const note = document.createElement('div');
+        note.className = 'search-results-more';
+        note.textContent = `Only the newest ${calls.length} are listed. Add a word to narrow it down.`;
+        list.appendChild(note);
+    }
+    if (!searchPanelDismissed) showSearchPanel();
+}
+
+function showSearchPanel() {
+    const panel = getSearchPanel();
+    panel.hidden = false;
+    placeSearchPanel();
+}
+
+function hideSearchPanel() {
+    const panel = document.getElementById('search-results');
+    if (!panel || panel.hidden) return;
+    panel.hidden = true;
+    searchPanelDismissed = true;
+    panel.querySelectorAll('audio').forEach(audio => audio.pause());
+}
+
+// Under the search box, or above it when the box is at the bottom (phones).
+function placeSearchPanel() {
+    const panel = document.getElementById('search-results');
+    const input = document.getElementById('search-input');
+    if (!panel || panel.hidden || !input) return;
+    const box = input.getBoundingClientRect();
+    const width = Math.min(440, window.innerWidth - 16);
+    panel.style.width = `${width}px`;
+    panel.style.left = `${Math.max(8, Math.min(box.left, window.innerWidth - width - 8))}px`;
+    if (box.top > window.innerHeight / 2) {
+        panel.style.top = '';
+        panel.style.bottom = `${window.innerHeight - box.top + 6}px`;
+        panel.style.maxHeight = `${Math.max(160, box.top - 50)}px`;
+    } else {
+        panel.style.bottom = '';
+        panel.style.top = `${box.bottom + 6}px`;
+        panel.style.maxHeight = `${Math.max(160, window.innerHeight - box.bottom - 20)}px`;
+    }
+}
+
+function showCallOnMap(pinId) {
+    const marker = markers[pinId];
+    if (!marker) return;
+    hideSearchPanel(); // on a phone the list covers the map
+    if (typeof markerGroups.zoomToShowLayer === 'function') {
+        markerGroups.zoomToShowLayer(marker, () => marker.openPopup());
+    } else {
+        map.setView(marker.getLatLng(), Math.max(map.getZoom(), 15));
+        marker.openPopup();
+    }
+}
+
+// A call named in the summary ticker: its pin, or the list with just that call.
+async function openSummaryCall(callId) {
+    const pinId = callPinFor(callId);
+    if (pinId != null && allMarkers[pinId].visible) {
+        showCallOnMap(pinId);
+        return;
+    }
+    const highlight = summaryHighlights.find(h => Number(h.id) === callId);
+    const run = ++searchRun;
+    let data = null;
+    try {
+        data = await fetchCallSearch('', [callId]);
+    } catch (err) {
+        console.error('Could not load the summary call:', err);
+    }
+    if (run !== searchRun) return;
+    searchPanelDismissed = false;
+    renderSearchPanel({
+        term: '',
+        title: data && data.calls.length ? 'From the summary' : 'That call could not be loaded.',
+        calls: data ? data.calls : [],
+        more: false,
+        summaryText: new Map(highlight ? [[callId, highlight.description]] : []),
+    });
 }
 
 function applyFilters() {
@@ -2867,19 +3136,8 @@ function applyFilters() {
 
     // Process each marker
     Object.keys(allMarkers).forEach(callId => {
-        const { marker, transcription, category, timestamp } = allMarkers[callId];
-        const callTime = new Date(timestamp * 1000);
-        const isWithinTimeRange = callTime >= filterTime;
-        
-        // Check if search term matches transcription or category
-        const matchesSearch = 
-            transcription.toLowerCase().includes(currentSearchTerm.toLowerCase()) || 
-            (category && category.toLowerCase().includes(currentSearchTerm.toLowerCase()));
-        
-        // Check if category filter matches
-        const matchesCategory = !selectedCategory || category === selectedCategory;
-            
-        const shouldDisplay = isWithinTimeRange && matchesSearch && matchesCategory;
+        const { marker } = allMarkers[callId];
+        const shouldDisplay = markerMatchesFilters(allMarkers[callId]);
 
         if (shouldDisplay) {
             markerGroups.addLayer(marker);
@@ -2908,6 +3166,7 @@ function applyFilters() {
     
     // Update category counts and sidebar *after* visibility is set
     updateCategoryCounts();
+    scheduleCallSearch(); // the list under the search box follows the same filters
 
     // Update heatmap if active
     if (document.getElementById('enable-heatmap').checked) {
@@ -4218,15 +4477,17 @@ function loadSummary() {
 
       // --- NEW TICKER CONTENT HANDLING ---
       // Create content with main summary and highlights
-      let baseContent = `${data.summary} | `;
+      let baseContent = `${escapeText(data.summary)} | `;
 
-      // Add highlights if available
-      if (data.highlights && data.highlights.length > 0) {
-        data.highlights.forEach(highlight => {
-          // IMPORTANT: Use the class "summary-highlight" here
-          baseContent += `<span class="summary-highlight">${highlight.talk_group}</span>: ${highlight.description} (${highlight.time}) | `;
-        });
-      }
+      // Add highlights if available. Each opens its call (see setupSearch),
+      // and the search box also matches their words.
+      summaryHighlights = Array.isArray(data.highlights) ? data.highlights : [];
+      summaryHighlights.forEach(highlight => {
+        const id = Number(highlight.id);
+        const open = Number.isInteger(id) && id > 0 ? ` class="summary-call" data-call-id="${id}" title="Open this call"` : '';
+        // IMPORTANT: Use the class "summary-highlight" here
+        baseContent += `<span${open}><span class="summary-highlight">${escapeText(highlight.talk_group)}</span>: ${escapeText(highlight.description)} (${escapeText(highlight.time)})</span> | `;
+      });
 
       // Add update time
       baseContent += `Updated: ${new Date(data.updated).toLocaleTimeString()} | `;

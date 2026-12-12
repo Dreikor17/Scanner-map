@@ -1195,6 +1195,51 @@ app.put('/api/markers/:id/location', requireAdmin, async (req, res) => {
   }
 });
 
+// The search box: every call in the time range, also the ones with no pin (no
+// address in the call, or one the lookup could not place). The map filters its
+// pins itself; this finds the rest. ids= adds calls the AI summary is about,
+// for a word that is only in the summary ("motorcycle" for a call that says MBC).
+const SEARCH_LIMIT = 40;
+app.get('/api/calls/search', (req, res) => {
+  const q = String(req.query.q || '').trim().toLowerCase().slice(0, 80);
+  const ids = String(req.query.ids || '').split(',')
+    .map((n) => parseInt(n, 10)).filter((n) => Number.isInteger(n) && n > 0).slice(0, 10);
+  const byText = q.length >= 2;
+  if (!byText && !ids.length) return res.json({ calls: [], more: false });
+
+  const hours = Math.min(Math.max(parseFloat(req.query.hours) || 12, 0.25), 24 * 31);
+  const since = Math.floor(Date.now() / 1000 - hours * 3600);
+  const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+  const where = [];
+  const params = [];
+  if (ids.length) where.push(`t.id IN (${ids.join(',')})`); // whole numbers only
+  if (byText) {
+    where.push(`(t.timestamp >= ? AND t.transcription IS NOT NULL AND (
+         lower(t.transcription) LIKE ? ESCAPE '\\'
+      OR lower(COALESCE(t.category, '')) LIKE ? ESCAPE '\\'
+      OR lower(COALESCE(t.address, '')) LIKE ? ESCAPE '\\'
+      OR lower(COALESCE(${tgResolved('alpha_tag')}, '')) LIKE ? ESCAPE '\\'))`);
+    params.push(since, like, like, like, like);
+  }
+  db.all(
+    `SELECT t.id, t.timestamp, t.category, t.transcription, t.page_tones, t.address,
+            t.lat IS NOT NULL AS placed, t.incident_id,
+            ${tgResolved('alpha_tag')} AS talk_group_name, ${tgResolved('tag')} AS talk_group_tag
+     FROM transcriptions t
+     WHERE ${where.join(' OR ')}
+     ORDER BY t.timestamp DESC
+     LIMIT ${SEARCH_LIMIT + 1}`,
+    params,
+    (err, rows) => {
+      if (err) {
+        console.error('Error searching calls:', err.message);
+        return res.status(500).json({ error: 'Search failed' });
+      }
+      res.json({ calls: rows.slice(0, SEARCH_LIMIT), more: rows.length > SEARCH_LIMIT });
+    }
+  );
+});
+
 app.get('/api/additional-transcriptions/:callId', (req, res) => {
   const callId = parseInt(req.params.callId, 10);
   const skip = parseInt(req.query.skip, 10) || 0;

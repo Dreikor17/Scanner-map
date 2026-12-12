@@ -3041,6 +3041,70 @@ place-autocomplete-element::part(icon) {
     cursor: pointer;
 }
 .incident-call-play:hover { background-color: var(--primary-color); color: var(--background-color); }
+
+/* Calls the search box found, under it (above it on phones). */
+#search-results {
+    position: fixed;
+    z-index: 1003;
+    display: flex;
+    flex-direction: column;
+    background: rgba(0, 0, 0, 0.92);
+    color: var(--text-color);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    box-shadow: 0 0 10px rgba(0, 255, 0, 0.5);
+    font: 13px 'Share Tech Mono', monospace;
+}
+#search-results[hidden] { display: none; }
+.search-results-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border-color);
+}
+.search-results-title { flex: 1 1 auto; }
+.search-results-close,
+.search-result-show {
+    flex: 0 0 auto;
+    padding: 1px 6px;
+    background-color: var(--hover-color);
+    color: var(--text-color);
+    border: 1px solid var(--border-color);
+    border-radius: 3px;
+    font: 11px 'Share Tech Mono', monospace;
+    cursor: pointer;
+}
+.search-results-close:hover,
+.search-result-show:hover { background-color: var(--primary-color); color: var(--background-color); }
+.search-results-list { overflow-y: auto; padding: 0 8px; }
+.search-result { padding: 6px 0; border-bottom: 1px dashed rgba(0, 255, 0, 0.35); }
+.search-result:last-child { border-bottom: none; }
+.search-result-head { display: flex; align-items: baseline; gap: 6px; margin-bottom: 3px; }
+.search-result-head small { margin-left: auto; opacity: 0.8; }
+.search-result-where {
+    padding: 0 5px;
+    border: 1px solid #00ccff;
+    border-radius: 8px;
+    color: #00ccff;
+    font-size: 10px;
+    line-height: 14px;
+    text-transform: uppercase;
+}
+.search-result-summary { margin-bottom: 3px; color: #00ccff; }
+.search-result-body { display: flex; align-items: flex-start; gap: 6px; }
+.search-result-text {
+    display: -webkit-box;
+    -webkit-line-clamp: 4;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+.search-results-more { padding: 6px 0; opacity: 0.8; }
+
+/* A call named in the summary ticker opens on a click; hovering stops the ticker. */
+.summary-call { cursor: pointer; }
+.summary-call:hover .summary-highlight { text-decoration: underline; }
+.ticker-wrap:hover .ticker { animation-play-state: paused; }
 /* A call from one of the incident's units (no address of its own) */
 .incident-call-tag {
     display: inline-block;
