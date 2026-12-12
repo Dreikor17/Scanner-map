@@ -66,7 +66,10 @@ const LIVE_FEED_MAX_QUEUE = 20; // on a busy channel the oldest waiting calls ar
 let liveFeedQueue = [];           // calls waiting to be played
 let liveFeedPlaying = null;       // { call, source } while a call plays
 let liveFeedSoundBlocked = false; // the browser holds sound until the page is clicked
-let autoSound = null; // a call playing by itself (playCallByItself): { callId, source, marker, findButton, wavesurfer, timer }
+let autoSound = null; // a call playing by itself (playCallByItself): { callId, audio, marker, findButton, wavesurfer, cleanup }
+let autoAudio = null; // the one player for calls that start by themselves (autoPlayer)
+let autoAudioUnlocked = false; // a tap has let it play (unlockAutoPlayer)
+const MAX_WAITING_CALLS = 10; // Track New Calls: calls waiting for the one playing to end
 let notificationBuffer = null; // the new-call sound, decoded once
 
 // Performance optimization variables
@@ -1184,8 +1187,8 @@ function addCallToIncident(anchorId, call) {
         audio.volume = Math.min(1, Math.max(0, globalVolumeLevel));
         playButton.textContent = 'Pause';
     });
-    audio.addEventListener('pause', () => { playButton.textContent = 'Play'; });
-    audio.addEventListener('ended', () => { playButton.textContent = 'Play'; });
+    audio.addEventListener('pause', () => { playButton.textContent = 'Play'; callStopped(); });
+    audio.addEventListener('ended', () => { playButton.textContent = 'Play'; callStopped(); });
     playButton.addEventListener('click', () => {
         // Playing by itself (it just came in): this stops it.
         if (autoSound && autoSound.callId === String(call.id)) { stopAutoSound({ resumeLiveFeed: true }); return; }
@@ -1332,9 +1335,13 @@ function handleIncidentUpdate(anchorId, call) {
     addPulsingEffectToMarker(anchorId);
 
     if (isTrackingNewCalls) {
-        marker.incidentAutoplay = item.querySelector('audio');
-        if (marker.isPopupOpen()) playIncidentAutoplay(marker);
-        else enqueueAnimation(marker, () => handleMarkerVisibility(marker));
+        // Its turn comes after the call that is playing, like any new call.
+        const audio = item.querySelector('audio');
+        enqueueAnimation(marker, () => {
+            marker.incidentAutoplay = audio;
+            if (marker.isPopupOpen()) playIncidentAutoplay(marker);
+            else handleMarkerVisibility(marker);
+        });
     }
     if (!isNewCallAudioMuted) playNewCallSound();
     updateCategoryCounts();
@@ -2564,18 +2571,33 @@ function processNextAnimation() {
         isAnimating = false;
         return;
     }
+    // A call is playing: the next one waits its turn (callStopped goes on).
+    if (isCallPlaying()) {
+        isAnimating = false;
+        return;
+    }
     console.log('[Track New Call] processNextAnimation dequeuing and starting animation.');
     isAnimating = true;
     const { marker, callback } = animationQueue.shift();
+    // Its popup is open already (a call joined it): no need to fly there.
+    if (marker.isPopupOpen()) {
+        callback();
+        setTimeout(processNextAnimation, 1500);
+        return;
+    }
     smoothFlyToNewMarker(marker, () => {
         callback();
-        processNextAnimation();
+        // The popup (and its call) can take a moment to open: then the next one,
+        // or wait while this call plays.
+        setTimeout(processNextAnimation, 1500);
     });
 }
 
 function enqueueAnimation(marker, callback) {
     console.log('[Track New Call] enqueueAnimation adding item to queue.');
     animationQueue.push({ marker, callback });
+    // A long wait: the oldest waiting calls are skipped (they stay on the map).
+    while (animationQueue.length > MAX_WAITING_CALLS) animationQueue.shift();
     if (!isAnimating) {
         processNextAnimation();
     }
@@ -2623,6 +2645,17 @@ function toggleNewCallAudioMute() {
 function playNewCallSound() {
     if (isNewCallAudioMuted) return;
     const ctx = window.audioContext;
+    // A phone may have put the page's sound to sleep between calls; after the first tap it may wake it.
+    if (ctx && ctx.state !== 'running' && ctx.state !== 'closed' && !playNewCallSound.waking) {
+        playNewCallSound.waking = true;
+        Promise.race([ctx.resume().catch(() => {}), new Promise(resolve => setTimeout(resolve, 300))])
+            .then(() => {
+                playNewCallSound.waking = false;
+                if (ctx.state === 'running') playNewCallSound();
+                else new Audio(appConfig.audio.notificationSound).play().catch(() => {}); // held until the page is tapped once
+            });
+        return;
+    }
     if (ctx && ctx.state === 'running') {
         // Through the page's sound (on after the first tap), so phones play it too.
         const play = (buffer) => {
@@ -3483,7 +3516,7 @@ function initWaveSurfer(callId, audioUrl, wavesurferStore, onReadyCallback, cont
             if (button) button.textContent = text;
         };
         wavesurferStore[callId].on('play', () => setButtonText('Pause'));
-        wavesurferStore[callId].on('pause', () => setButtonText('Play'));
+        wavesurferStore[callId].on('pause', () => { setButtonText('Play'); callStopped(); });
 
         // WaveSurfer event listeners
         wavesurferStore[callId].on('ready', function() {
@@ -3506,6 +3539,7 @@ function initWaveSurfer(callId, audioUrl, wavesurferStore, onReadyCallback, cont
             if (button) {
                 button.textContent = 'Play';
             }
+            callStopped();
         });
 
         wavesurferStore[callId].on('error', function(error) {
@@ -3542,51 +3576,106 @@ function playWaveSurferAudio(callId, wavesurferStore, marker = null) {
 }
 
 // --- Calls that start by themselves ---
-// A phone will not start an audio player nobody tapped, so a call that starts by
-// itself plays through the page's one sound channel (Web Audio), which the first
-// tap anywhere on the page switches on (unlockPageSound). Its Play button says
-// "Pause" only once the sound is going, and a tap on it stops the call.
-async function playCallByItself(callId, { marker = null, findButton = () => null, wavesurfer = () => null } = {}) {
+// A phone will not start a player nobody tapped. So a call that starts by itself
+// (a tracked new call, a call joining an open incident, the history window's
+// newest call) plays on one shared audio player, which the first tap anywhere
+// lets play (unlockAutoPlayer); after that it may play call after call. A
+// normal audio player also plays with an iPhone on silent, as the Play buttons
+// do, where Web Audio would stay quiet. The Play button says "Pause" only once
+// the sound is going, and a tap on it stops the call.
+function autoPlayer() {
+    if (!autoAudio) {
+        autoAudio = new Audio();
+        autoAudio.preload = 'auto';
+        autoAudio.setAttribute('playsinline', '');
+    }
+    return autoAudio;
+}
+
+// A tenth of a second of silence, made here: the clip the first tap plays.
+function silentClipUrl() {
+    const n = 800;
+    const buf = new ArrayBuffer(44 + n);
+    const v = new DataView(buf);
+    const text = (at, str) => { for (let i = 0; i < str.length; i++) v.setUint8(at + i, str.charCodeAt(i)); };
+    text(0, 'RIFF'); v.setUint32(4, 36 + n, true); text(8, 'WAVEfmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, 8000, true); v.setUint32(28, 8000, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true);
+    text(36, 'data'); v.setUint32(40, n, true);
+    new Uint8Array(buf, 44).fill(128);
+    return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+}
+
+// Runs inside a tap (unlockPageSound): playing something then is what lets
+// this player play later without one.
+function unlockAutoPlayer() {
+    if (autoAudioUnlocked || autoSound || unlockAutoPlayer.trying) return;
+    const audio = autoPlayer();
+    audio.src = silentClipUrl();
+    const started = audio.play();
+    if (started && typeof started.then === 'function') {
+        unlockAutoPlayer.trying = true;
+        started.then(() => {
+            autoAudioUnlocked = true;
+            if (!autoSound) audio.pause();
+        }).catch(() => { /* the next tap tries again */ })
+          .then(() => { unlockAutoPlayer.trying = false; });
+    }
+}
+
+function playCallByItself(callId, { marker = null, findButton = () => null, wavesurfer = () => null } = {}) {
     stopAutoSound();
-    const sound = { callId: String(callId), source: null, marker, findButton, wavesurfer, timer: null };
+    const audio = autoPlayer();
+    const sound = { callId: String(callId), audio, marker, findButton, wavesurfer, started: false, cleanup: () => {} };
     autoSound = sound;
-    try {
-        const ctx = liveFeedAudioContext();
-        if (!ctx) throw new Error('no audio');
-        if (ctx.state !== 'running') {
-            // Without a tap on the page first this never finishes: a moment only.
-            await Promise.race([ctx.resume().catch(() => {}), new Promise(resolve => setTimeout(resolve, 300))]);
+    const mine = () => autoSound === sound;
+    const onPlaying = () => {
+        if (!mine()) return;
+        if (!sound.started) {
+            sound.started = true;
+            // One call at a time: a Live Feed call cut off here plays again afterwards.
+            if (liveFeedPlaying && liveFeedPlaying.call) liveFeedQueue.unshift(liveFeedPlaying.call);
+            stopLiveFeedSound();
         }
-        if (ctx.state !== 'running') {
-            showSoundHint();
-            throw new Error('the page has not been tapped yet');
-        }
-        const response = await fetch(`/audio/${Number(callId)}`);
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const buffer = await ctx.decodeAudioData(await response.arrayBuffer());
-        if (autoSound !== sound) return; // stopped meanwhile
-        const source = ctx.createBufferSource();
-        source.buffer = buffer;
-        if (window.globalGainNode) window.globalGainNode.gain.value = globalVolumeLevel;
-        source.connect(window.globalGainNode || ctx.destination);
-        source.onended = () => { if (autoSound === sound) stopAutoSound({ resumeLiveFeed: true }); };
-        sound.source = source;
-        // One call at a time: a Live Feed call cut off here plays again afterwards.
-        if (liveFeedPlaying && liveFeedPlaying.call) liveFeedQueue.unshift(liveFeedPlaying.call);
-        stopLiveFeedSound();
-        const startedAt = ctx.currentTime;
-        source.start(0);
         const button = findButton();
         if (button) button.textContent = 'Pause';
-        // The waveform's cursor follows the sound.
-        sound.timer = setInterval(() => {
-            const ws = wavesurfer();
-            if (!ws) return;
-            try { ws.setTime(Math.min(buffer.duration, ctx.currentTime - startedAt)); } catch (_) { /* not loaded yet */ }
-        }, 100);
-    } catch (error) {
-        console.warn(`Call ${callId} did not play by itself:`, error.message);
-        if (autoSound === sound) stopAutoSound({ resumeLiveFeed: true });
+    };
+    // The waveform's cursor follows the sound.
+    const onTime = () => {
+        const ws = mine() && wavesurfer();
+        if (ws) { try { ws.setTime(audio.currentTime); } catch (_) { /* not loaded yet */ } }
+    };
+    const onEnded = () => { if (mine()) stopAutoSound({ resumeLiveFeed: true }); };
+    // Paused from outside the page (the phone's controls, a phone call).
+    const onPause = () => { if (mine() && sound.started && !audio.ended) stopAutoSound({ resumeLiveFeed: true, keepPlace: true }); };
+    const onError = () => {
+        if (!mine()) return;
+        console.warn(`Call ${callId} did not play by itself: the recording did not load`);
+        stopAutoSound({ resumeLiveFeed: true });
+    };
+    audio.addEventListener('playing', onPlaying);
+    audio.addEventListener('timeupdate', onTime);
+    audio.addEventListener('ended', onEnded);
+    audio.addEventListener('pause', onPause);
+    audio.addEventListener('error', onError);
+    sound.cleanup = () => {
+        audio.removeEventListener('playing', onPlaying);
+        audio.removeEventListener('timeupdate', onTime);
+        audio.removeEventListener('ended', onEnded);
+        audio.removeEventListener('pause', onPause);
+        audio.removeEventListener('error', onError);
+    };
+    audio.src = `/audio/${Number(callId)}`;
+    audio.volume = Math.min(1, Math.max(0, globalVolumeLevel));
+    const started = audio.play();
+    if (started && typeof started.catch === 'function') {
+        started.catch(error => {
+            if (!mine()) return;
+            // Nobody has tapped the page yet: say so.
+            if (error && error.name === 'NotAllowedError') showSoundHint();
+            console.warn(`Call ${callId} did not play by itself:`, error && error.message);
+            stopAutoSound({ resumeLiveFeed: true });
+        });
     }
 }
 
@@ -3596,16 +3685,30 @@ function stopAutoSound({ resumeLiveFeed = false, keepPlace = false } = {}) {
     const sound = autoSound;
     if (!sound) return;
     autoSound = null;
-    if (sound.timer) clearInterval(sound.timer);
-    if (sound.source) {
-        sound.source.onended = null;
-        try { sound.source.stop(); } catch (_) { /* already over */ }
-    }
+    sound.cleanup();
+    const at = sound.audio.currentTime || 0;
+    try { sound.audio.pause(); } catch (_) { /* not started */ }
     const button = sound.findButton();
     if (button) button.textContent = 'Play';
     const ws = sound.wavesurfer();
-    if (ws && !keepPlace) { try { ws.setTime(0); } catch (_) { /* not loaded */ } }
+    if (ws) { try { ws.setTime(keepPlace ? at : 0); } catch (_) { /* not loaded */ } }
     if (resumeLiveFeed) playNextLiveFeedCall();
+    callStopped();
+}
+
+// Is a call playing (or about to)? Track New Calls waits for it to end.
+function isCallPlaying() {
+    if (autoSound) return true;
+    const stores = [wavesurfers, talkgroupModalWavesurfers];
+    if (stores.some(store => Object.values(store).some(ws => ws && typeof ws.isPlaying === 'function' && ws.isPlaying()))) return true;
+    return Array.from(document.querySelectorAll('.incident-call audio')).some(audio => !audio.paused && !audio.ended);
+}
+
+// A call stopped or ended: Track New Calls goes on to the next one waiting.
+function callStopped() {
+    setTimeout(() => {
+        if (!isAnimating && animationQueue.length && !isCallPlaying()) processNextAnimation();
+    }, 400);
 }
 
 // The page has not been tapped yet, so nothing can play by itself.
@@ -4776,7 +4879,7 @@ function setupLiveFeed() {
 
     // Phone browsers play nothing by itself until the page has been tapped once:
     // the first tap or key switches the page's sound on (new calls, Live Feed).
-    ['pointerdown', 'touchend', 'keydown'].forEach(type => document.addEventListener(type, unlockPageSound, true));
+    ['pointerdown', 'touchend', 'click', 'keydown'].forEach(type => document.addEventListener(type, unlockPageSound, true));
 
     // The channels picked earlier in this browser.
     try {
@@ -5038,6 +5141,9 @@ function liveFeedAudioContext() {
 
 // Called from a click: the browser lets a page play sound once it has been clicked.
 function unlockPageSound() {
+    unlockAutoPlayer();
+    // iPhone: Web Audio (the Live Feed, the new-call sound) plays on silent too, like the calls.
+    try { if (navigator.audioSession && navigator.audioSession.type !== 'playback') navigator.audioSession.type = 'playback'; } catch (_) { /* not offered */ }
     const ctx = liveFeedAudioContext();
     const on = () => {
         const hint = document.getElementById('sound-hint');
@@ -5232,6 +5338,9 @@ function setGlobalVolume(volume) {
             }
         }
     });
+
+    // The player for calls that start by themselves (phones set their own volume).
+    if (autoAudio) autoAudio.volume = volume;
     
     // Update any volume sliders that may exist
     const volumeSlider = document.getElementById('global-volume');
