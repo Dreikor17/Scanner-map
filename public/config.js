@@ -24,7 +24,7 @@ const config = {
   // Marker icons
   icons: {
     // One pin shape for every call; its colour and symbol say which service it is.
-    // default: anything that is not police, fire or medical.
+    // default: anything that is not police, fire or medical. crash: vehicle crashes.
     default: {
       iconUrl: 'pin-other.svg',
       iconSize: [25, 41],
@@ -48,6 +48,12 @@ const config = {
       iconSize: [25, 41],
       iconAnchor: [12.5, 40],
       popupAnchor: [0, -34]
+    },
+    crash: {
+      iconUrl: 'pin-crash.svg',
+      iconSize: [25, 41],
+      iconAnchor: [12.5, 40],
+      popupAnchor: [0, -34]
     }
   },
 
@@ -67,10 +73,11 @@ const config = {
       fire: ['Fire'],
       ems: ['EMS']
     },
-    // Then the call's category. A category that contains one of these words
-    // turns a fire pin into the medical pin (fire and EMS often share a
-    // dispatch channel).
+    // Then the call's category. A category that contains one of these words:
+    // crash gets the crash pin on any talkgroup; ems turns a fire pin into the
+    // medical pin (fire and EMS often share a dispatch channel).
     categories: {
+      crash: ['COLLISION', 'MVC', 'CRASH'],
       ems: ['MEDICAL', 'INJURED', 'UNCONSCIOUS', 'CONSCIOUSNESS', 'BREATHING', 'PASSED OUT', 'OVERDOSE', 'CARDIAC', 'STROKE', 'SEIZURE']
     },
     // Used when the tag decides nothing: looks at talkgroup names.

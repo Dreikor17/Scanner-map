@@ -2357,13 +2357,15 @@ function startMarkerRelocation(callId, originalMarker, modal) {
 
 // Get Marker Icon Based on Call Data
 // The pin for a call: its talkgroup says which service, and its category can
-// say more (markerClassification.categories in config.js). Fire and EMS often
-// share a dispatch channel, so a medical call there gets the medical pin.
+// say more (markerClassification.categories in config.js). A crash gets the
+// crash pin on any channel. Fire and EMS often share a dispatch channel, so a
+// medical call there gets the medical pin.
 function pinForCall(call) {
     const icon = getMarkerIcon(call.talk_group_name, call.talk_group_id, call.audio_file_path, call.talk_group_tag);
     const category = String(call.category || '').toUpperCase();
     const rules = appConfig.markerClassification.categories || {};
     const says = (kind) => (rules[kind] || []).some(word => word && category.includes(String(word).toUpperCase()));
+    if (customIcons.crash && says('crash')) return customIcons.crash;
     if (customIcons.ems && icon === customIcons.fire && says('ems')) return customIcons.ems;
     return icon;
 }
