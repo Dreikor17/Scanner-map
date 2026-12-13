@@ -60,7 +60,6 @@ const config = {
   // Audio settings
   audio: {
     notificationSound: '/notification-sound.mp3',
-    liveStreamUrl: 'n/a', // not used anymore.
   },
   
   // Marker classification rules
@@ -87,25 +86,18 @@ const config = {
     },
     // Used when the tag decides nothing: looks at talkgroup names.
     // Format: { type: [string match patterns] }
+    // Add your own channels' names here, for example 'Metro PD Dispatch'.
     police: [
-      'TXDPS Tyler 1',
-      'MCPD',
-      'Police',
-      'PGSO 1 Disp',
-      'Gregg SO Disp 2',
-      'TXDPS',
-	  'PGPD'
+      'Police'
     ],
     fire: [
-      'MCFR',
-      'Fire',
-	  'RefuseCol',
-	  'PGFD'
+      'Fire'
     ],
-    // Audio path based classifications, use this if talkgroup name dont contain pd/fd etc will check audio file name.
+    // Then the recording's file name, for recorders that put the agency
+    // there, for example police: ['Metro_PD'].
     audioPaths: {
-      police: ['Gladewater_PD'],
-      fire: ['Gladewater_Fire']
+      police: [],
+      fire: []
     }
   },
   
@@ -115,17 +107,6 @@ const config = {
     radius: 25,
     blur: 19,
     maxZoom: 17
-  },
-  
-  // UI text and labels
-  ui: {
-    appTitle: 'Scanner Map',
-    toggleModeLabels: {
-      day: 'Switch to Night Mode',
-      night: 'Switch to Satellite Mode',
-      satellite: 'Switch to Day Mode'
-    },
-    liveStreamButtonText: 'Listen Live'
   },
   
   // Map styling
@@ -144,36 +125,10 @@ const config = {
     duration: 1
   },
   
-  // Geocoding settings
+  // Address search in the admin's marker tools
   geocoding: {
-    defaultArea: {
-      lat: 39.078925, 
-      lng: -76.933018
-    },
-    // Maximum results to show in dropdown
-    maxResults: 5,
     // Minimum characters required to trigger search
-    minQueryLength: 3,
-    // Preferred geocoding provider (google, locationiq, or auto)
-    preferredProvider: 'auto', // auto will use available providers
-    // LocationIQ specific settings
-    locationiq: {
-      countrycodes: 'us', // Limit to US results (comma-separated for multiple countries)
-      limit: 5, // Reduced maximum results for more focused results
-      normalizecity: 1, // Normalize city names
-      // Location bias settings (similar to Google's autocomplete bias)
-      bias: {
-        enabled: true, // Enable location bias
-        lat: 39.078925, // Default latitude (same as defaultArea)
-        lon: -76.933018, // Default longitude (same as defaultArea)
-        bounded: 1, // Restrict results to a bounding box around the bias point (1 = true, 0 = false)
-        radius: 25 // Reduced search radius in kilometers around the bias point for more local results
-      },
-      // Additional parameters for better geographical restriction
-      tag: 'place:city,place:town,place:village,place:suburb,place:neighbourhood', // Restrict to populated places and neighborhoods
-      importancesort: 1, // Sort by importance
-      accept_language: 'en' // Prefer English results
-    }
+    minQueryLength: 3
   }
 };
 

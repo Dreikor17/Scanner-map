@@ -67,12 +67,6 @@ if (missingVars.length > 0) {
   process.exit(1);
 }
 
-// Set default values for any missing optional variables
-if (!process.env.GEOCODING_STATE) process.env.GEOCODING_STATE = 'MD';
-if (!process.env.GEOCODING_COUNTRY) process.env.GEOCODING_COUNTRY = 'us';
-if (!process.env.GEOCODING_CITY) process.env.GEOCODING_CITY = 'Baltimore';
-if (!process.env.GEOCODING_TARGET_COUNTIES) process.env.GEOCODING_TARGET_COUNTIES = 'Baltimore,Baltimore City,Anne Arundel,Howard,Carroll,Harford';
-
 // Parse target counties into array
 const TARGET_COUNTIES = process.env.GEOCODING_TARGET_COUNTIES.split(',').map(county => county.trim());
 
@@ -373,12 +367,22 @@ const TALK_GROUP_META = {};
  * @param {import('sqlite3').Database} [db]
  */
 function loadTalkGroups(db) {
+  // Called again while running (bot.js reloads it), so the new list is built
+  // aside and swapped in at once: a lookup never sees a half-loaded list, and
+  // channels deleted since the last load drop out.
+  const fresh = {};
+  const swapIn = () => {
+    Object.keys(TALK_GROUP_META).forEach((key) => { delete TALK_GROUP_META[key]; });
+    Object.assign(TALK_GROUP_META, fresh);
+    return TALK_GROUP_META;
+  };
   // Seed from legacy env vars first (so DB can override with richer data).
   Object.keys(TALK_GROUPS).forEach((id) => {
-    TALK_GROUP_META[id] = { town: TALK_GROUPS[id], county: null };
+    fresh[id] = { town: TALK_GROUPS[id], county: null };
   });
 
   if (!db || typeof db.all !== 'function') {
+    swapIn();
     logger.info(`Loaded ${Object.keys(TALK_GROUP_META).length} talk groups (env only; no DB handle)`);
     return Promise.resolve(TALK_GROUP_META);
   }
@@ -386,6 +390,8 @@ function loadTalkGroups(db) {
   return new Promise((resolve) => {
     db.all('SELECT id, system, alpha_tag, description, county FROM talk_groups', (err, rows) => {
       if (err) {
+        // A reload that fails keeps the list already loaded.
+        if (!Object.keys(TALK_GROUP_META).length) swapIn();
         logger.warn(`Could not load talk_groups from DB: ${err.message}. Using env vars only.`);
         return resolve(TALK_GROUP_META);
       }
@@ -403,9 +409,10 @@ function loadTalkGroups(db) {
         // Store under a system-scoped key so overlapping ids across systems keep
         // their own county hint, plus a plain-id key as a best-effort fallback
         // for callers that don't know the system.
-        if (sys) TALK_GROUP_META[`${sys}:${id}`] = meta;
-        if (!TALK_GROUP_META[id] || sys === '') TALK_GROUP_META[id] = meta;
+        if (sys) fresh[`${sys}:${id}`] = meta;
+        if (!fresh[id] || sys === '') fresh[id] = meta;
       });
+      swapIn();
       logger.info(`Loaded ${Object.keys(TALK_GROUP_META).length} talk group entries (DB + env) for geocoding context`);
       resolve(TALK_GROUP_META);
     });
@@ -1219,38 +1226,6 @@ async function geocodeAddressWithGoogleMaps(address) {
 
 
 /**
- * Hyperlinks an address within the transcript text using coordinates.
- * @param {string} transcript - The transcript text.
- * @param {string} address - The address text to find and replace.
- * @param {number} lat - Latitude.
- * @param {number} lng - Longitude.
- * @returns {string} - Transcription with hyperlinked address.
- */
-function hyperlinkAddress(transcript, address, lat, lng) {
-  // Use a generic Google Maps URL with coordinates for the link
-  if (!address || address.trim() === '' || lat === null || lng === null) {
-    return transcript;
-  }
-
-  const encodedCoords = `${lat},${lng}`;
-  // Link to Google Maps centered on the coordinates
-  const mapUrl = `https://www.google.com/maps/search/?api=1&query=${encodedCoords}`;
-
-  try {
-      // Use a global, case-insensitive regex to replace all instances of the plain address text
-      // Escape special regex characters in the address string
-      const escapedAddress = escapeRegExp(address);
-      const regex = new RegExp(`\\b${escapedAddress}\\b`, 'gi');
-      // Replace with Markdown link using the coordinate-based URL
-      return transcript.replace(regex, `[${address}](${mapUrl})`);
-  } catch (e) {
-      logger.error(`Error creating regex for hyperlinking address "${address}": ${e.message}`);
-      return transcript; // Return original transcript if regex fails
-  }
-}
-
-
-/**
  * Extracts potential addresses from a transcript using local LLM. (remains the same)
  * @param {string} transcript - The transcript text.
  * @param {string} talkGroupId - The talk group ID associated with the transcript.
@@ -1335,54 +1310,8 @@ async function extractAddress(transcript, talkGroupId, systemName) {
 }
 
 
-/**
- * Processes a transcript to extract and geocode addresses.
- * Note: Now relies on the updated geocodeAddress and hyperlinkAddress.
- * @param {string} transcript - The transcript text.
- * @param {string} talkGroupId - The talk group ID associated with the transcript.
- * @returns {Promise<{ geocodedResult: { lat: number, lng: number, formatted_address: string, county: string }, linkedTranscript: string } | null>} - Geocoded data and updated transcript or null.
- */
-async function processTranscriptAndLink(transcript, talkGroupId) {
-  // Verify the AI backend is reachable (only relevant for local Ollama).
-  if (AI_PROVIDER.toLowerCase() === 'ollama') {
-    try {
-      const response = await fetch(`${OLLAMA_URL}/api/version`);
-      if (!response.ok) {
-        logger.error('Ollama server is not responding properly');
-        return null;
-      }
-    } catch (error) {
-      logger.error(`Ollama server connection error: ${error.message}. Make sure Ollama is running at ${OLLAMA_URL}`);
-      return null;
-    }
-  }
-
-  const extractedAddress = await extractAddress(transcript, talkGroupId);
-
-  if (!extractedAddress) {
-    logger.info('No valid address extracted from transcript.');
-    return null; // Return null if no address extracted
-  }
-
-  // Geocode the single extracted address
-  const geocodeResult = await geocodeAddress(extractedAddress, { transcript, talkGroupId });
-
-  if (geocodeResult) {
-    // Hyperlink the address in the original transcript using the geocoded coordinates
-    const linkedTranscript = hyperlinkAddress(transcript, geocodeResult.formatted_address, geocodeResult.lat, geocodeResult.lng);
-    return { geocodedResult: geocodeResult, linkedTranscript: linkedTranscript };
-  } else {
-    logger.warn(`Failed to geocode extracted address: "${extractedAddress}"`);
-    return null; // Return null if geocoding failed
-  }
-}
-
-
 module.exports = {
   extractAddress,
   geocodeAddress,
-  hyperlinkAddress, // Note: Signature changed slightly if used directly
-  processTranscriptAndLink, // Renamed for clarity, returns linked text now
-  processTranscript: processTranscriptAndLink, // Alias for backward compatibility
   loadTalkGroups
 };

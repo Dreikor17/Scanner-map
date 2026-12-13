@@ -1027,8 +1027,9 @@
           geoBtn.addEventListener('click', async () => {
             if (tryParseLatLon(addr.value)) { coord.textContent = `→ ${lat.toFixed(5)}, ${lon.toFixed(5)}`; return; }
             geoBtn.disabled = true; geoBtn.textContent = '…';
-            const g = await api('/api/setup/geocode-search?q=' + encodeURIComponent(addr.value));
-            if (g && g.lat != null) { lat = g.lat; lon = g.lon; coord.textContent = `→ ${g.label || ''} (${(+lat).toFixed(5)}, ${(+lon).toFixed(5)})`; }
+            const reply = await api('/api/setup/geocode-search?q=' + encodeURIComponent(addr.value)).catch(() => null);
+            const g = reply && Array.isArray(reply.results) ? reply.results[0] : null;
+            if (g && g.lat != null && g.lon != null) { lat = +g.lat; lon = +g.lon; coord.textContent = `→ ${g.label || ''} (${lat.toFixed(5)}, ${lon.toFixed(5)})`; }
             else { coord.textContent = 'No match'; }
             geoBtn.disabled = false; geoBtn.textContent = 'Find';
           });
@@ -1077,7 +1078,7 @@
       });
 
       c.appendChild(el('h1', { style: 'font-size:18px;margin-top:18px' }, 'Backup'));
-      const backup = el('a', { class: 'btn btn-primary', href: '/api/setup/backup-db' + (authToken ? '?token=' + encodeURIComponent(authToken) : '') }, '⬇ Download database backup');
+      const backup = el('a', { class: 'btn btn-primary', href: '/api/setup/backup-db' }, '⬇ Download database backup');
       c.appendChild(backup);
       c.appendChild(el('div', { class: 'hint', style: 'margin-top:6px' }, 'Saves a copy of botdata.db. Keep regular backups before updates.'));
 
@@ -1241,7 +1242,7 @@
           const del = el('button', { class: 'btn btn-sm btn-danger', type: 'button' }, 'Terminate');
           del.addEventListener('click', async () => {
             if (!confirm('Terminate this session?')) return;
-            const rr = await adminFetch('/api/sessions/' + encodeURIComponent(s.token), { method: 'DELETE' });
+            const rr = await adminFetch('/api/sessions/' + encodeURIComponent(s.id), { method: 'DELETE' });
             toast(rr.ok ? 'Session terminated' : 'Failed', rr.ok ? 'ok' : 'err'); load();
           });
           td.appendChild(del); tr.appendChild(td); tbody.appendChild(tr);
@@ -1292,7 +1293,7 @@
         if (!confirm('Purge matching calls from the map?')) return;
         const r = await adminFetch('/api/calls/purge', { method: 'POST', body: JSON.stringify({ timeRangeStart: start, timeRangeEnd: end }) });
         res.className = r.ok ? 'result ok' : 'result err';
-        res.textContent = r.ok ? `Purged ${(r.data && (r.data.purged || r.data.count)) || ''} call(s).` : ((r.data && r.data.error) || 'Failed');
+        res.textContent = r.ok ? `Purged ${(r.data && r.data.purgedCount) || 0} call(s).` : ((r.data && r.data.error) || 'Failed');
       });
       undoBtn.addEventListener('click', async () => {
         const r = await adminFetch('/api/calls/undo-last-purge', { method: 'POST', body: '{}' });

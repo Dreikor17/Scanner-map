@@ -12,10 +12,10 @@ const fetch = require('node-fetch');
 const fs = require('fs');
 
 // --- Modernized shared modules ---
-const { applyBaseSecurity, apiLimiter, authLimiter } = require('./src/security/middleware');
-const { createStorage, isDbMode, buildKey } = require('./src/storage');
+const { applyBaseSecurity, apiLimiter } = require('./src/security/middleware');
+const { createStorage } = require('./src/storage');
 const { mountSetup } = require('./src/setup/routes');
-const { runMigrations } = require('./src/db/migrations');
+const { runMigrations, addColumnIfMissing } = require('./src/db/migrations');
 const incidents = require('./src/incidents');
 const { getPublicBaseUrl } = require('./src/utils/publicUrl');
 const geo = require('./src/geo/providers');
@@ -29,17 +29,11 @@ if (!fs.existsSync(logsDir)) {
 const {
   WEBSERVER_PORT,
   WEBSERVER_PASSWORD,
-  PUBLIC_DOMAIN,
-  TIMEZONE,
   ENABLE_AUTH, // New environment variable for toggling authentication
   SESSION_DURATION_DAYS = "7", // Default 7 days if not specified
   MAX_SESSIONS_PER_USER = "5", // Default 5 sessions if not specified
   // --- NEW: Storage Env Vars ---
   STORAGE_MODE = 'local', // Default to local if not set
-  S3_ENDPOINT,
-  S3_BUCKET_NAME,
-  S3_ACCESS_KEY_ID,
-  S3_SECRET_ACCESS_KEY,
   // --- NEW: AI Provider Env Vars ---
   AI_PROVIDER = 'ollama', // Can be 'ollama' or 'openai'
   OPENAI_API_KEY,
@@ -66,6 +60,31 @@ app.set('trust proxy', 1);
 applyBaseSecurity(app); // helmet + compression
 app.use(express.json()); // parse JSON bodies
 app.use('/api/', apiLimiter);
+
+// --- Changes only from this site's own pages ---
+// The browser keeps the login and sends it by itself, so without this a page
+// on any other site could make a signed-in admin's browser post here (a form
+// that deletes every talkgroup, say). Browsers say where a request comes
+// from (Sec-Fetch-Site; older ones only Origin), and a change from anywhere
+// else is refused. Requests with neither (scripts, curl) are not from a
+// page in a browser.
+app.use((req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+  const site = req.get('sec-fetch-site');
+  let foreign = false;
+  if (site) {
+    foreign = site !== 'same-origin' && site !== 'none';
+  } else if (req.get('origin')) {
+    try {
+      const from = new URL(req.get('origin')).host;
+      foreign = from !== req.get('host') && from !== req.get('x-forwarded-host');
+    } catch (_) {
+      foreign = true; // "null": a sandboxed or local page
+    }
+  }
+  if (foreign) return res.status(403).json({ error: "Changes are accepted only from this site's own pages." });
+  return next();
+});
 
 // --- Login gate ---
 // There is always an admin account (user "admin", password WEBSERVER_PASSWORD,
@@ -162,9 +181,11 @@ app.get('/api/config/geocoding', (req, res) => {
   res.json({ provider: geo.providerName(process.env) });
 });
 
-// Address search for the map's search box and manual plotting. The browser
-// calls this when the user presses Enter, not on every keystroke.
-app.get('/api/geocode/search', async (req, res) => {
+// Address search and reverse lookup for the admin's marker tools (Enter
+// Address, and the log of a moved or deleted marker). Admin only: each
+// lookup uses the geocoding provider's daily budget (or the free services'
+// one-per-second queue), which visitors could otherwise use up.
+app.get('/api/geocode/search', requireAdmin, async (req, res) => {
   const q = (req.query.q || '').toString().trim();
   if (q.length < 3) return res.json({ results: [] });
   const lat = parseFloat(req.query.lat);
@@ -180,7 +201,7 @@ app.get('/api/geocode/search', async (req, res) => {
   }
 });
 
-app.get('/api/geocode/reverse', async (req, res) => {
+app.get('/api/geocode/reverse', requireAdmin, async (req, res) => {
   const lat = parseFloat(req.query.lat);
   const lon = parseFloat(req.query.lon);
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) return res.status(400).json({ error: 'lat and lon required' });
@@ -197,11 +218,12 @@ app.get('/api/geocode/reverse', async (req, res) => {
 // publicMap says whether viewing needs a login.
 app.get('/api/auth/is-admin', async (req, res) => {
   if (!accountsEnabled) {
-    return res.json({ isAdmin: false, authEnabled: false, publicMap: true });
+    // No admin password yet: the admin tools work from the local network
+    // only (requireAdmin), so only there does the map offer them.
+    return res.json({ isAdmin: isLocalAddress(req.ip), authEnabled: false, publicMap: true });
   }
 
-  const authHeader = req.headers['authorization'];
-  const adminStatus = await isAdminUser(authHeader);
+  const adminStatus = await isAdminRequest(req);
   res.json({ isAdmin: adminStatus, authEnabled: true, publicMap: !authEnabled });
 });
 
@@ -227,11 +249,6 @@ app.post('/api/auth/logout', async (req, res) => {
   }
   res.append('Set-Cookie', `${SIGNED_OUT_COOKIE}=1; Path=/; HttpOnly; SameSite=Lax`);
   res.json({ ok: true });
-});
-
-// Test endpoint to verify server is working
-app.get('/api/test', (req, res) => {
-  res.json({ message: 'Server is working', timestamp: Date.now() });
 });
 
 // --- Storage backend (local | s3 | r2 | b2 | minio | db) ---
@@ -275,19 +292,16 @@ const db = new sqlite3.Database('./botdata.db', sqlite3.OPEN_READWRITE, (err) =>
 // The call processor writes to this database too: wait for its lock, don't fail.
 db.configure('busyTimeout', 5000);
 
-db.run(`ALTER TABLE transcriptions ADD COLUMN category TEXT`, err => {
-  // Ignore error if column already exists
-  if (!err || err.message.includes('duplicate column name')) {
-    console.log('Category column exists or was created successfully');
-  }
-});
-
 // Ensure performance indexes + storage columns exist.
 const schemaReady = runMigrations(db).catch((e) => console.error('[Webserver] migrations:', e.message));
 
-// Create authentication tables if authentication is enabled
+// Create authentication tables if authentication is enabled.
+// sessions.revoked: the admin ended this session in Settings (Terminate). The
+// row stays as a marker, so the login that device's browser keeps sending
+// does not simply start a new session (see basicAuth).
+let authSchemaReady = Promise.resolve();
 if (accountsEnabled) {
-  db.serialize(() => {
+  authSchemaReady = new Promise((resolve) => db.serialize(() => {
     // Users table
     db.run(`
       CREATE TABLE IF NOT EXISTS users (
@@ -310,10 +324,12 @@ if (accountsEnabled) {
         last_activity DATETIME DEFAULT CURRENT_TIMESTAMP,
         ip_address TEXT,
         user_agent TEXT,
+        revoked INTEGER NOT NULL DEFAULT 0,
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
       )
     `);
-  });
+    addColumnIfMissing(db, 'sessions', 'revoked', 'INTEGER NOT NULL DEFAULT 0', resolve);
+  }));
 }
 
 // Helper Functions for Authentication
@@ -448,7 +464,8 @@ async function verifyBasic(authHeader, ip) {
 
 // One session per browser: reuse this user's live session from the same address
 // and browser instead of starting one on every request (which pushed the page's
-// own session token out after MAX_SESSIONS_PER_USER requests).
+// own session token out after MAX_SESSIONS_PER_USER requests). A session the
+// admin ended is returned too, with revoked set: the caller signs the browser out.
 const pendingSessions = new Map();
 async function sessionFor(user, req) {
   const ip = req.ip || null;
@@ -467,7 +484,7 @@ async function sessionFor(user, req) {
   if (pendingSessions.has(key)) return pendingSessions.get(key);
   const p = (async () => {
     const live = await dbAllP(
-      `SELECT id FROM sessions WHERE user_id = ? AND expires_at > datetime('now') ORDER BY created_at ASC`,
+      `SELECT id FROM sessions WHERE user_id = ? AND revoked = 0 AND expires_at > datetime('now') ORDER BY created_at ASC`,
       [user.id]
     );
     for (let k = 0; k < live.length - MAX_SESSIONS + 1; k++) {
@@ -506,8 +523,8 @@ async function createSession(userId, req) {
 async function validateSession(token) {
   return new Promise((resolve, reject) => {
     db.get(
-      `SELECT * FROM sessions 
-       WHERE token = ? AND expires_at > datetime('now')`,
+      `SELECT s.* FROM sessions s JOIN users u ON u.id = s.user_id
+       WHERE s.token = ? AND s.revoked = 0 AND s.expires_at > datetime('now')`,
       [token],
       (err, session) => {
         if (err) reject(err);
@@ -721,8 +738,17 @@ const basicAuth = async (req, res, next) => {
         res.set('WWW-Authenticate', 'Basic realm="Scanner Map", charset="UTF-8"');
         return res.status(401).send('Invalid credentials.');
       }
+      const session = await sessionFor(user, req);
+      if (session.revoked) {
+        // Ended in Settings. Like "Log out": the login this browser still
+        // sends is refused, so it asks for it again, and the login typed next
+        // is accepted (the marker is gone by then).
+        await dbRunP('DELETE FROM sessions WHERE id = ?', [session.id]);
+        res.set('WWW-Authenticate', 'Basic realm="Scanner Map", charset="UTF-8"');
+        return res.status(401).send('This device was signed out. Sign in again to continue.');
+      }
       req.user = user;
-      req.session = await sessionFor(user, req);
+      req.session = session;
       return next();
     }
     res.set('WWW-Authenticate', 'Basic realm="Scanner Map", charset="UTF-8"');
@@ -741,88 +767,57 @@ const optionalAuth = async (req, res, next) => {
     try {
       const user = await verifyBasic(authHeader, req.ip);
       if (user) {
-        req.user = user;
-        req.session = await sessionFor(user, req);
+        const session = await sessionFor(user, req);
+        // Ended in Settings: a visitor until it signs in again at /admin.
+        if (!session.revoked) {
+          req.user = user;
+          req.session = session;
+        }
       }
     } catch (_) { /* treat as a visitor */ }
   }
   return next();
 };
 
-// Admin Authentication Middleware
-const adminAuth = async (req, res, next) => {
-  // Skip authentication if disabled in .env
-  if (!accountsEnabled) {
-    return next();
-  }
-
-  const authHeader = req.headers['authorization'];
-  if (!authHeader) {
-    return res.status(401).send('Admin authentication required.');
-  }
-
-  // Accept a Bearer session token (this is what the in-browser Settings/map
-  // pages send). Previously only Basic admin:password was accepted, which is
-  // why "Manage Sessions" and other admin tools failed from the browser.
-  if (authHeader.startsWith('Bearer ')) {
-    try {
-      if (await isAdminUser(authHeader)) return next();
-    } catch (_) { /* fall through */ }
-    return res.status(401).send('Invalid or expired session.');
-  }
-
-  // Fall back to Basic admin:password (for scripts / curl).
-  if (authHeader.startsWith('Basic ')) {
-    const user = await verifyBasic(authHeader, req.ip).catch(() => null);
-    if (user && user.username === 'admin') return next();
-    return res.status(401).send('Invalid admin credentials.');
-  }
-
-  return res.status(401).send('Unsupported authentication method.');
-};
-
-// Helper function to check if user is admin
-async function isAdminUser(authHeader) {
-  if (!accountsEnabled || !authHeader) {
-    return false;
-  }
-
+// Is this request from the admin? The login gate has already checked a
+// browser login and put it in req.user (a signed-out or ended device is a
+// visitor there); a session token (Bearer) from the Settings page or the
+// map is checked here.
+async function isAdminRequest(req) {
+  if (!accountsEnabled) return false;
+  if (req.user) return req.user.username === 'admin';
+  const bearer = /^Bearer (\S+)$/i.exec(req.headers.authorization || '');
+  if (!bearer) return false;
   try {
-    // Check if it's a Bearer token (session-based auth)
-    if (authHeader.startsWith('Bearer ')) {
-      const token = authHeader.split(' ')[1];
-      if (!token) {
-        return false;
-      }
-
-      // Validate the session token
-      const session = await validateSession(token);
-      if (!session) {
-        return false;
-      }
-
-      // Get the user from the session
-      const user = await new Promise((resolve, reject) => {
-        db.get('SELECT username FROM users WHERE id = ?', [session.user_id], (err, row) => {
-          if (err) reject(err);
-          else resolve(row);
-        });
-      });
-
-      // Check if the user is admin
-      return user && user.username === 'admin';
-    }
-
-    // Check if it's Basic auth (username:password)
-    if (authHeader.startsWith('Basic ')) {
-      const user = await verifyBasic(authHeader);
-      return !!user && user.username === 'admin';
-    }
-
-    return false;
+    const session = await validateSession(bearer[1]);
+    if (!session) return false;
+    const user = await dbGetP('SELECT username FROM users WHERE id = ?', [session.user_id]);
+    return !!user && user.username === 'admin';
   } catch (error) {
-    console.error('Error in isAdminUser:', error);
+    console.error('Error checking for the admin:', error.message);
     return false;
+  }
+}
+
+// Private and loopback addresses: this computer and the local network.
+function isLocalAddress(ip) {
+  let a = String(ip || '').toLowerCase();
+  const zone = a.indexOf('%');
+  if (zone >= 0) a = a.slice(0, zone);
+  if (a.startsWith('::ffff:') && a.includes('.')) a = a.slice(7);
+  if (a.includes('.')) {
+    const p = a.split('.').map(Number);
+    if (p.length !== 4 || p.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    return p[0] === 127 || p[0] === 10 || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) ||
+      (p[0] === 192 && p[1] === 168) || (p[0] === 169 && p[1] === 254);
+  }
+  return a === '::1' || /^f[cd][0-9a-f]{2}:/.test(a) || /^fe[89ab][0-9a-f]:/.test(a);
+}
+
+// Drop live-feed connections that match (a deleted user, an ended session).
+function dropLiveConnections(matches) {
+  for (const socket of io.sockets.sockets.values()) {
+    if (socket.data && socket.data.userId != null && matches(socket.data)) socket.disconnect(true);
   }
 }
 
@@ -985,17 +980,19 @@ app.get('/api/sessions/current', (req, res) => {
   }
 });
 
-app.get('/api/sessions', adminAuth, (req, res) => {
+// The list for Settings. Session tokens stay out of it: a token alone signs in.
+app.get('/api/sessions', requireAdmin, (req, res) => {
   if (!accountsEnabled) {
     return res.json([]);
   }
 
   const userId = req.query.userId;
   let query = `
-    SELECT s.*, u.username, s.ip_address, s.user_agent
+    SELECT s.id, s.user_id, s.created_at, s.expires_at, s.last_activity,
+           s.ip_address, s.user_agent, u.username
     FROM sessions s 
     JOIN users u ON s.user_id = u.id 
-    WHERE s.expires_at > datetime('now')
+    WHERE s.expires_at > datetime('now') AND s.revoked = 0
   `;
   const params = [];
 
@@ -1015,22 +1012,38 @@ app.get('/api/sessions', adminAuth, (req, res) => {
   });
 });
 
-app.delete('/api/sessions/:token', adminAuth, (req, res) => {
+// End a session (by its number, not its token, which would land in logs).
+// The device is signed out: its live feed is cut, and the login its browser
+// still sends is asked for again (see basicAuth). The row stays as the marker
+// for that, at least for one more session length.
+app.delete('/api/sessions/:id', requireAdmin, async (req, res) => {
   if (!accountsEnabled) {
     return res.json({ message: 'Authentication is disabled' });
   }
-
-  db.run(
-    'DELETE FROM sessions WHERE token = ?',
-    [req.params.token],
-    function(err) {
-      if (err) {
-        console.error('Error deleting session:', err);
-        return res.status(500).json({ error: 'Internal server error' });
-      }
-      res.json({ message: 'Session terminated successfully' });
-    }
-  );
+  if (!/^\d+$/.test(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid session id.' });
+  }
+  const id = parseInt(req.params.id, 10);
+  try {
+    const s = await dbGetP('SELECT id, user_id, ip_address, user_agent FROM sessions WHERE id = ?', [id]);
+    if (!s) return res.status(404).json({ error: 'Session not found.' });
+    // Any other session of the same device goes, so the marker is its newest.
+    await dbRunP(
+      'DELETE FROM sessions WHERE user_id = ? AND ip_address IS ? AND user_agent IS ? AND id <> ?',
+      [s.user_id, s.ip_address, s.user_agent, id]
+    );
+    await dbRunP(
+      `UPDATE sessions SET revoked = 1, token = ?,
+         expires_at = MAX(expires_at, datetime(?)) WHERE id = ?`,
+      [`ended-${generateSessionToken()}`, new Date(Date.now() + SESSION_DURATION).toISOString(), id]
+    );
+    dropLiveConnections((d) => d.sessionId === id ||
+      (d.userId === s.user_id && d.ip === s.ip_address && d.ua === s.user_agent));
+    res.json({ message: 'Session terminated successfully' });
+  } catch (err) {
+    console.error('Error deleting session:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
 app.get('/api/sessions/me', (req, res) => {
@@ -1041,7 +1054,7 @@ app.get('/api/sessions/me', (req, res) => {
   db.all(
     `SELECT id, created_at, expires_at, ip_address, user_agent 
      FROM sessions 
-     WHERE user_id = ? AND expires_at > datetime('now')
+     WHERE user_id = ? AND revoked = 0 AND expires_at > datetime('now')
      ORDER BY created_at DESC`,
     [req.user.id],
     (err, sessions) => {
@@ -1055,7 +1068,7 @@ app.get('/api/sessions/me', (req, res) => {
 });
 
 // User Management Routes (Admin Only when auth is enabled)
-app.post('/api/users', adminAuth, async (req, res) => {
+app.post('/api/users', requireAdmin, async (req, res) => {
   if (!accountsEnabled) {
     return res.status(400).json({ error: 'Authentication is disabled' });
   }
@@ -1101,7 +1114,7 @@ app.post('/api/users', adminAuth, async (req, res) => {
   }
 });
 
-app.get('/api/users', adminAuth, (req, res) => {
+app.get('/api/users', requireAdmin, (req, res) => {
   if (!accountsEnabled) {
     return res.json([]);
   }
@@ -1111,7 +1124,7 @@ app.get('/api/users', adminAuth, (req, res) => {
             COUNT(s.id) as active_sessions
      FROM users u
      LEFT JOIN sessions s ON u.id = s.user_id 
-        AND s.expires_at > datetime('now')
+        AND s.expires_at > datetime('now') AND s.revoked = 0
      GROUP BY u.id
      ORDER BY u.created_at DESC`,
     [],
@@ -1125,7 +1138,7 @@ app.get('/api/users', adminAuth, (req, res) => {
   );
 });
 
-app.delete('/api/users/:id', adminAuth, (req, res) => {
+app.delete('/api/users/:id', requireAdmin, (req, res) => {
   if (!accountsEnabled) {
     return res.status(400).json({ error: 'Authentication is disabled' });
   }
@@ -1141,6 +1154,14 @@ app.delete('/api/users/:id', adminAuth, (req, res) => {
     if (err) {
       console.error('Error deleting user:', err);
       return res.status(500).json({ error: 'Internal server error.' });
+    }
+    if (this.changes) {
+      // Their sessions and live feed go too. (The table's ON DELETE CASCADE
+      // never runs: SQLite has foreign keys off unless asked.)
+      db.run('DELETE FROM sessions WHERE user_id = ?', [userId], (e) => {
+        if (e) console.error('Error deleting the sessions of a deleted user:', e.message);
+      });
+      dropLiveConnections((d) => d.userId === userId);
     }
     res.json({ message: 'User deleted successfully.' });
   });
@@ -1165,22 +1186,36 @@ function tgResolved(col) {
 }
 
 // API Routes for call data
-app.get('/api/calls', (req, res) => {
-  // 1 hour to 31 days (the search allows the same; the page asks for a week at most).
-  const hours = Math.min(Math.max(parseInt(req.query.hours, 10) || 12, 1), 24 * 31);
-  // Convert hours to a Unix timestamp (seconds) for the WHERE clause
-  const sinceTimestampUnix = Math.floor((Date.now() - hours * 60 * 60 * 1000) / 1000);
+// The calls a request asks for, in Unix seconds: since/until (the page's
+// custom range, at most 31 days long), else the last `hours` (minHours to 31
+// days, 12 when not given).
+function callWindow(query, minHours) {
+  const now = Math.floor(Date.now() / 1000);
+  const from = parseInt(query.since, 10);
+  const to = parseInt(query.until, 10);
+  if (Number.isInteger(from) && Number.isInteger(to) && from > 0 && to > from) {
+    return { since: Math.max(from, to - 31 * 24 * 3600), until: to };
+  }
+  // No upper limit (as before): a recorder whose clock runs ahead still shows.
+  const hours = Math.min(Math.max(parseFloat(query.hours) || 12, minHours), 24 * 31);
+  return { since: Math.floor(now - hours * 3600), until: Number.MAX_SAFE_INTEGER };
+}
 
-  console.log(`Fetching calls since Unix timestamp: ${sinceTimestampUnix} (${hours} hours ago)`);
+app.get('/api/calls', (req, res) => {
+  // 1 hour to 31 days (the search allows the same; the page asks for a week at most),
+  // or the custom range's start and end.
+  const { since: sinceTimestampUnix, until: untilTimestampUnix } = callWindow(req.query, 1);
+
+  console.log(`Fetching calls from ${sinceTimestampUnix} to ${untilTimestampUnix} (Unix seconds)`);
 
   db.all(
     `
     SELECT t.*, ${tgResolved('alpha_tag')} AS talk_group_name, ${tgResolved('tag')} AS talk_group_tag
     FROM transcriptions t
-    WHERE t.timestamp >= ? AND t.lat IS NOT NULL AND t.lon IS NOT NULL
+    WHERE t.timestamp >= ? AND t.timestamp <= ? AND t.lat IS NOT NULL AND t.lon IS NOT NULL
     ORDER BY t.timestamp DESC
     `,
-    [sinceTimestampUnix], // Use Unix timestamp for the query
+    [sinceTimestampUnix, untilTimestampUnix], // Use Unix timestamp for the query
     (err, rows) => {
       if (err) {
         console.error('Error fetching calls:', err);
@@ -1206,11 +1241,11 @@ app.get('/api/calls', (req, res) => {
         WHERE t.lat IS NULL AND t.incident_id IS NULL
           AND f.incident_id IN (
             SELECT incident_id FROM transcriptions
-            WHERE timestamp >= ? AND lat IS NOT NULL AND lon IS NOT NULL AND incident_id IS NOT NULL
+            WHERE timestamp >= ? AND timestamp <= ? AND lat IS NOT NULL AND lon IS NOT NULL AND incident_id IS NOT NULL
           )
         ORDER BY t.timestamp DESC
         `,
-        [sinceTimestampUnix],
+        [sinceTimestampUnix, untilTimestampUnix],
         (followErr, followups) => {
           if (followErr) {
             // The map still works without them.
@@ -1227,18 +1262,34 @@ app.get('/api/calls', (req, res) => {
   );
 });
 
-// Admin gate for changes: admin-only once an admin password exists (open only before that, on first run).
+// The admin gate for Settings and every change. Until an admin password
+// exists (first run) there is no one to ask, so then only this computer and
+// the local network may use them, not visitors from the internet. (Session
+// tokens in links, ?token=, are no longer taken: they ended up in proxy logs
+// and browser history. The browser's own login covers download links.)
 async function requireAdmin(req, res, next) {
-  if (!accountsEnabled) return next();
-  try {
-    // Accept the Authorization header, or a ?token= query param (used for
-    // file download links like the database backup, where headers can't be set).
-    let authHeader = req.headers['authorization'];
-    if (!authHeader && req.query && req.query.token) authHeader = `Bearer ${req.query.token}`;
-    const ok = await isAdminUser(authHeader);
-    if (ok) return next();
-  } catch (_) { /* fall through */ }
+  if (!accountsEnabled) {
+    if (isLocalAddress(req.ip)) return next();
+    return res.status(403).json({ error: 'Set an admin password first. Until then, Settings work only from the local network.' });
+  }
+  if (await isAdminRequest(req)) return next();
   return res.status(403).json({ error: 'Admin privileges required' });
+}
+
+// The recordings of deleted calls. Removed after the rows, so a failure
+// leaves a file behind, never a call without its recording. (Before, they
+// stayed on disk for good: the clean-up only looks at calls still stored.)
+async function removeRecordings(rows) {
+  for (const row of rows) {
+    await dbRunP('DELETE FROM audio_files WHERE transcription_id = ?', [row.id]).catch(() => {});
+    const key = row.storage_key || row.audio_file_path;
+    if (!key || !storage) continue;
+    try {
+      await storage.delete(key);
+    } catch (e) {
+      console.warn(`[Markers] Could not delete the recording ${key}: ${e.message}`);
+    }
+  }
 }
 
 // A marker stands for every call of its incident (src/incidents.js), so
@@ -1253,6 +1304,12 @@ app.delete('/api/markers/:id', requireAdmin, async (req, res) => {
   try {
     const call = await dbGetP('SELECT incident_id FROM transcriptions WHERE id = ?', [markerId]);
     let deletedCalls = 0;
+    const recordings = !call ? [] : await dbAllP(
+      call.incident_id
+        ? 'SELECT id, storage_key, audio_file_path FROM transcriptions WHERE incident_id = ?'
+        : 'SELECT id, storage_key, audio_file_path FROM transcriptions WHERE id = ?',
+      [call.incident_id || markerId]
+    );
     if (call && call.incident_id) {
       deletedCalls = await incidents.remove(db, call.incident_id);
     } else if (call) {
@@ -1262,6 +1319,7 @@ app.delete('/api/markers/:id', requireAdmin, async (req, res) => {
       deletedCalls = 1;
     }
     res.json({ message: 'Marker deleted successfully', deletedCalls });
+    removeRecordings(recordings).catch((e) => console.warn(`[Markers] ${e.message}`));
   } catch (err) {
     console.error('Error deleting marker:', err);
     res.status(500).json({ error: 'Internal server error' });
@@ -1305,19 +1363,18 @@ app.get('/api/calls/search', (req, res) => {
   const byText = q.length >= 2;
   if (!byText && !ids.length) return res.json({ calls: [], more: false });
 
-  const hours = Math.min(Math.max(parseFloat(req.query.hours) || 12, 0.25), 24 * 31);
-  const since = Math.floor(Date.now() / 1000 - hours * 3600);
+  const { since, until } = callWindow(req.query, 0.25);
   const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
   const where = [];
   const params = [];
   if (ids.length) where.push(`t.id IN (${ids.join(',')})`); // whole numbers only
   if (byText) {
-    where.push(`(t.timestamp >= ? AND t.transcription IS NOT NULL AND (
+    where.push(`(t.timestamp >= ? AND t.timestamp <= ? AND t.transcription IS NOT NULL AND (
          lower(t.transcription) LIKE ? ESCAPE '\\'
       OR lower(COALESCE(t.category, '')) LIKE ? ESCAPE '\\'
       OR lower(COALESCE(t.address, '')) LIKE ? ESCAPE '\\'
       OR lower(COALESCE(${tgResolved('alpha_tag')}, '')) LIKE ? ESCAPE '\\'))`);
-    params.push(since, like, like, like, like);
+    params.push(since, until, like, like, like, like);
   }
   db.all(
     `SELECT t.id, t.timestamp, t.category, t.transcription, t.page_tones, t.address,
@@ -1388,17 +1445,55 @@ app.get('/api/additional-transcriptions/:callId', (req, res) => {
 app.get('/api/talkgroup/:talkgroupId/calls', (req, res) => {
   const talkgroupId = parseInt(req.params.talkgroupId, 10);
   const sinceId = parseInt(req.query.sinceId, 10) || 0; // For polling
-  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 100); // Default 30 (what the page asks for), 100 at most
+  // The page's own polls: the calls recorded since then, newest first
+  const sinceTime = parseInt(req.query.sinceTime, 10) || 0;
+  // Default 30 (a page); up to 1000 when the page opens at an older call (offsetOf)
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 1000);
+  const offsetOf = parseInt(req.query.offsetOf, 10) || 0;
   const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0); // Default offset 0
 
   if (isNaN(talkgroupId)) {
     return res.status(400).json({ error: 'Invalid talkgroup ID' });
   }
 
+  // Where a call sits in this channel's history (newest first), so the page
+  // can load down to it at once. null: not a call of this channel.
+  if (offsetOf > 0) {
+    return db.get(
+      `SELECT COUNT(*) AS n, (SELECT 1 FROM transcriptions WHERE id = ? AND talk_group_id = ? AND transcription IS NOT NULL) AS here
+       FROM transcriptions t, (SELECT timestamp AS ts FROM transcriptions WHERE id = ?) c
+       WHERE t.talk_group_id = ? AND t.transcription IS NOT NULL
+         AND (t.timestamp > c.ts OR (t.timestamp = c.ts AND t.id > ?))`,
+      [offsetOf, talkgroupId, offsetOf, talkgroupId, offsetOf],
+      (err, row) => {
+        if (err) {
+          console.error(`Error finding call ${offsetOf} in talkgroup ${talkgroupId}:`, err);
+          return res.status(500).json({ error: 'Internal server error' });
+        }
+        res.json({ offset: row && row.here ? row.n : null });
+      }
+    );
+  }
+
   let query;
   const params = [];
+  // A call's row is there from the moment it arrives, before its text: the
+  // list showed it as "No transcription" for good. It waits for its text now,
+  // at most 10 minutes from its recording (a call stuck that way still shows).
+  const notPending = `NOT (COALESCE(t.unfinished, 0) = 1 AND t.transcription = '' AND COALESCE(t.timestamp, 0) > ?)`;
+  const pendingCutoff = Math.floor(Date.now() / 1000) - 600;
 
-  if (sinceId > 0) {
+  if (sinceTime > 0) {
+    query = `
+      SELECT t.id, t.transcription, t.page_tones, t.timestamp, ${tgResolved('alpha_tag')} AS talk_group_name
+      FROM transcriptions t
+      WHERE t.talk_group_id = ? AND t.timestamp >= ?
+        AND t.transcription IS NOT NULL AND ${notPending}
+      ORDER BY t.timestamp DESC, t.id DESC
+      LIMIT 200
+    `;
+    params.push(talkgroupId, sinceTime, pendingCutoff);
+  } else if (sinceId > 0) {
     // Polling request: Get calls strictly newer than the last known ID (200 at a time)
     console.log(`Polling calls for talkgroup ${talkgroupId} since ID: ${sinceId}`);
     query = `
@@ -1417,11 +1512,11 @@ app.get('/api/talkgroup/:talkgroupId/calls', (req, res) => {
       SELECT t.id, t.transcription, t.page_tones, t.timestamp, ${tgResolved('alpha_tag')} AS talk_group_name
       FROM transcriptions t
       WHERE t.talk_group_id = ? 
-        AND t.transcription IS NOT NULL
-      ORDER BY t.timestamp DESC -- Show newest first overall
+        AND t.transcription IS NOT NULL AND ${notPending}
+      ORDER BY t.timestamp DESC, t.id DESC -- newest first; the id keeps pages from overlapping
       LIMIT ? OFFSET ?
     `;
-    params.push(talkgroupId, limit, offset);
+    params.push(talkgroupId, pendingCutoff, limit, offset);
   }
 
   db.all(query, params, (err, rows) => {
@@ -1430,7 +1525,9 @@ app.get('/api/talkgroup/:talkgroupId/calls', (req, res) => {
       return res.status(500).json({ error: 'Internal server error' });
     }
 
-    if (sinceId > 0) {
+    if (sinceTime > 0) {
+      // polled every 5 s while a history window is open: not logged
+    } else if (sinceId > 0) {
        console.log(`Poll returned ${rows.length} calls for talkgroup ${talkgroupId} since ID ${sinceId}`); 
     } else {
        console.log(`Paginated load returned ${rows.length} calls for talkgroup ${talkgroupId}`);
@@ -1472,19 +1569,38 @@ app.get('/api/call/:id/details', (req, res) => {
 // Socket.IO Setup
 // The live feed needs the same login as the page. The browser's first
 // (polling) request carries its login; the map also passes its session token.
+// Each connection remembers whose it is (socket.data), so deleting a user or
+// ending a session cuts it off (dropLiveConnections).
 io.use(async (socket, next) => {
   if (!authEnabled) return next();
   try {
     const h = socket.handshake.headers.authorization || '';
+    // The address as Express sees it behind the one trusted proxy.
+    const forwarded = String(socket.handshake.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
+    const ip = forwarded.length ? forwarded[forwarded.length - 1] : socket.handshake.address;
+    const ua = socket.handshake.headers['user-agent'] || null;
     const token = (socket.handshake.auth && socket.handshake.auth.token) ||
       (h.startsWith('Bearer ') ? h.slice(7) : null);
-    if (token && await validateSession(token)) return next();
+    const session = token ? await validateSession(token) : null;
+    if (session) {
+      socket.data = { userId: session.user_id, sessionId: session.id, ip, ua };
+      return next();
+    }
     if (h.startsWith('Basic ')) {
-      // The address as Express sees it behind the one trusted proxy.
-      const forwarded = String(socket.handshake.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
-      const ip = forwarded.length ? forwarded[forwarded.length - 1] : socket.handshake.address;
       if (loginRefusedFor(ip, h)) return next(new Error('Too many wrong sign-in attempts'));
-      if (await verifyBasic(h, ip)) return next();
+      const user = await verifyBasic(h, ip);
+      if (user) {
+        // A device whose session was ended in Settings signs in again first.
+        const last = await dbGetP(
+          `SELECT revoked FROM sessions WHERE user_id = ? AND ip_address IS ? AND user_agent IS ?
+             AND expires_at > datetime('now') ORDER BY created_at DESC LIMIT 1`,
+          [user.id, ip || null, ua]
+        );
+        if (!(last && last.revoked)) {
+          socket.data = { userId: user.id, sessionId: null, ip, ua };
+          return next();
+        }
+      }
     }
   } catch (_) { /* fall through */ }
   next(new Error('Authentication required'));
@@ -1689,8 +1805,8 @@ setInterval(checkForLiveFeedCalls, 2500); // Poll for live feed slightly offset,
 
 // --- End Polling Logic ---
 
-// Server Startup
-server.listen(WEBSERVER_PORT, () => {
+// Server Startup (once the sessions table has its revoked column)
+authSchemaReady.then(() => server.listen(WEBSERVER_PORT, () => {
   console.log(`Web server running on port ${WEBSERVER_PORT}`);
   console.log(`Audio URL base: ${getPublicBaseUrl()}/audio/`);
   
@@ -1705,7 +1821,7 @@ server.listen(WEBSERVER_PORT, () => {
     console.log(`Session duration: ${SESSION_DURATION / (24 * 60 * 60 * 1000)} days`);
     console.log(`Max sessions per user: ${MAX_SESSIONS}`);
   }
-});
+}));
 
 // Add correction logging endpoint
 app.post('/api/log/correction', requireAdmin, (req, res) => {
@@ -1849,20 +1965,18 @@ app.get('/api/categories', (req, res) => {
 });
 
 // Get count of calls that would be purged (Admin Only when auth is enabled)
-app.get('/api/calls/purge-count', async (req, res) => {
-  // Check authentication if enabled
-  if (accountsEnabled) {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !(await isAdminUser(authHeader))) {
-      return res.status(403).json({ error: 'Admin access required' });
-    }
-  }
+// A list from the request: repeated (?a=1&a=2), comma-joined (?a=1,2, which is
+// what the map sends) or a JSON array.
+const listParam = (v) => (Array.isArray(v) ? v : (v == null ? [] : [v]))
+  .flatMap((s) => String(s).split(','))
+  .map((s) => s.trim())
+  .filter(Boolean);
 
-  // Parse query parameters - handle both array and single values
-  const talkgroupIds = req.query.talkgroupIds ? 
-    (Array.isArray(req.query.talkgroupIds) ? req.query.talkgroupIds : [req.query.talkgroupIds]) : [];
-  const categories = req.query.categories ? 
-    (Array.isArray(req.query.categories) ? req.query.categories : [req.query.categories]) : [];
+app.get('/api/calls/purge-count', requireAdmin, async (req, res) => {
+  // (Several talkgroups were compared as one "101,102" value, so the count was
+  // 0 and the map refused to purge.)
+  const talkgroupIds = listParam(req.query.talkgroupIds);
+  const categories = listParam(req.query.categories);
   
   // Handle timeRange parameters from query string
   const timeRangeStart = req.query.timeRangeStart;
@@ -1933,17 +2047,11 @@ app.get('/api/calls/purge-count', async (req, res) => {
 });
 
 // Purge calls by setting coordinates to NULL (Admin Only when auth is enabled)
-app.post('/api/calls/purge', async (req, res) => {
+app.post('/api/calls/purge', requireAdmin, async (req, res) => {
   try {
-    // Check authentication if enabled
-    if (accountsEnabled) {
-      const authHeader = req.headers.authorization;
-      if (!authHeader || !(await isAdminUser(authHeader))) {
-        return res.status(403).json({ error: 'Admin access required' });
-      }
-    }
-
-    const { talkgroupIds, categories, timeRangeStart, timeRangeEnd } = req.body;
+    const { timeRangeStart, timeRangeEnd } = req.body || {};
+    const talkgroupIds = listParam((req.body || {}).talkgroupIds);
+    const categories = listParam((req.body || {}).categories);
 
     // Validate input
     if (!timeRangeStart || !timeRangeEnd) {
@@ -2031,134 +2139,61 @@ app.post('/api/calls/purge', async (req, res) => {
 });
 
 // Check if there's a purge operation that can be undone
-app.get('/api/calls/can-undo-purge', async (req, res) => {
-  // Check authentication if enabled
-  if (accountsEnabled) {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !(await isAdminUser(authHeader))) {
-      return res.status(403).json({ error: 'Admin access required' });
-    }
-  }
-
+app.get('/api/calls/can-undo-purge', requireAdmin, async (req, res) => {
   if (!lastPurgeDetails) {
     return res.json({ canUndo: false, message: 'No purge operation to undo' });
   }
 
   // No time limit for undo operations
 
-  res.json({ 
-    canUndo: true, 
-    message: `Can undo purge of ${lastPurgeDetails.purgedCount} calls`,
-    purgeDetails: {
-      categories: lastPurgeDetails.categories,
-      talkgroups: lastPurgeDetails.talkgroupIds,
-      timeRange: {
-        start: new Date(lastPurgeDetails.timeRangeStart * 1000).toLocaleString(),
-        end: new Date(lastPurgeDetails.timeRangeEnd * 1000).toLocaleString()
-      },
-      timestamp: new Date(lastPurgeDetails.timestamp).toLocaleString()
-    }
+  res.json({
+    canUndo: true,
+    message: `Can undo purge of ${lastPurgeDetails.purgedCount} calls`
   });
 });
 
-// Undo last purge operation (Admin Only when auth is enabled)
-app.post('/api/calls/undo-last-purge', async (req, res) => {
-  try {
-    // Check authentication if enabled
-    if (accountsEnabled) {
-      const authHeader = req.headers.authorization;
-      if (!authHeader || !(await isAdminUser(authHeader))) {
-        return res.status(403).json({ error: 'Admin access required' });
-      }
-    }
-
-    // Check if there's a last purge to undo
-    if (!lastPurgeDetails) {
-      return res.status(400).json({ error: 'No purge operation to undo' });
-    }
-
-    // No time limit for undo operations
-
-    // Build the WHERE clause to restore coordinates
-    let whereConditions = ['lat IS NULL AND lon IS NULL']; // Only restore calls that have no coordinates
-    let params = [];
-
-    // Add talkgroup filter if specified
-    if (lastPurgeDetails.talkgroupIds && lastPurgeDetails.talkgroupIds.length > 0) {
-      whereConditions.push(`talk_group_id IN (${lastPurgeDetails.talkgroupIds.map(() => '?').join(',')})`);
-      params.push(...lastPurgeDetails.talkgroupIds);
-    }
-
-    // Add category filter if specified
-    if (lastPurgeDetails.categories && lastPurgeDetails.categories.length > 0) {
-      // Use UPPER() to make case-insensitive comparison
-      whereConditions.push(`UPPER(category) IN (${lastPurgeDetails.categories.map(() => 'UPPER(?)').join(',')})`);
-      params.push(...lastPurgeDetails.categories);
-    }
-
-    // Add time range filter
-    whereConditions.push('timestamp BETWEEN ? AND ?');
-    params.push(lastPurgeDetails.timeRangeStart, lastPurgeDetails.timeRangeEnd);
-
-    const whereClause = whereConditions.join(' AND ');
-
-    // Execute the restore query
-    const restoreQuery = `UPDATE transcriptions SET lat = (SELECT lat FROM transcriptions_backup WHERE id = transcriptions.id), lon = (SELECT lon FROM transcriptions_backup WHERE id = transcriptions.id) WHERE ${whereClause}`;
-    
-    // Since we don't have a backup table, we'll need to restore from the original coordinates
-    // For now, we'll use a different approach - restore based on the original query
-    const restoreQuery2 = `UPDATE transcriptions SET lat = (SELECT lat FROM transcriptions WHERE id = transcriptions.id), lon = (SELECT lon FROM transcriptions WHERE id = transcriptions.id) WHERE ${whereClause}`;
-    
-    // Check if database is available
-    if (!db) {
-      console.error('[Undo Purge] Database not available');
-      return res.status(500).json({ error: 'Database not available' });
-    }
-
-    // Check if we have the original coordinates stored
-    if (!lastPurgeDetails.originalCoordinates || lastPurgeDetails.originalCoordinates.length === 0) {
-      return res.status(400).json({ error: 'No original coordinates available for restoration' });
-    }
-
-    // Restore the original coordinates for each call
-    let restoredCount = 0;
-    let hasError = false;
-
-    for (const coord of lastPurgeDetails.originalCoordinates) {
-      const restoreQuery = `UPDATE transcriptions SET lat = ?, lon = ? WHERE id = ?`;
-      
-      db.run(restoreQuery, [coord.lat, coord.lon, coord.id], function(err) {
-        if (err) {
-          console.error(`Error restoring coordinates for call ${coord.id}:`, err);
-          hasError = true;
-        } else {
-          restoredCount++;
-        }
-      });
-    }
-
-    // Wait a bit for all updates to complete, then respond
-    setTimeout(() => {
-      if (hasError) {
-        return res.status(500).json({ error: 'Some calls could not be restored' });
-      }
-
-      // Clear the last purge details after successful undo
-      const undonePurgeDetails = { ...lastPurgeDetails };
-      lastPurgeDetails = null;
-
-      res.json({ 
-        success: true, 
-        restoredCount: restoredCount,
-        message: `Successfully restored ${restoredCount} calls to the map`,
-        undonePurge: undonePurgeDetails
-      });
-    }, 100);
-
-  } catch (error) {
-    console.error('Unexpected error in undo purge endpoint:', error);
-    res.status(500).json({ error: 'Internal server error during undo operation' });
+// Undo the last purge: put back the coordinates the purge cleared. All in one
+// transaction, answered when it is done (before: one update per call, and the
+// answer came after a fixed 100 ms, so big undos reported too few and errors
+// were lost). A call placed again since the purge keeps its new place, so an
+// undo that failed part way can simply be run again.
+app.post('/api/calls/undo-last-purge', requireAdmin, (req, res) => {
+  if (!lastPurgeDetails) {
+    return res.status(400).json({ error: 'No purge operation to undo' });
   }
+  const coords = lastPurgeDetails.originalCoordinates || [];
+  if (!coords.length) {
+    return res.status(400).json({ error: 'No original coordinates available for restoration' });
+  }
+  const undoing = lastPurgeDetails;
+  let restored = 0;
+  let failure = null;
+  const note = (err) => { if (err && !failure) failure = err; };
+  // Queued together (serialize), so no other request's statement runs inside it.
+  db.serialize(() => {
+    db.run('BEGIN IMMEDIATE', note);
+    for (const c of coords) {
+      db.run(
+        'UPDATE transcriptions SET lat = ?, lon = ? WHERE id = ? AND lat IS NULL AND lon IS NULL',
+        [c.lat, c.lon, c.id],
+        function (err) { if (err) note(err); else restored += this.changes; }
+      );
+    }
+    db.run('COMMIT', (commitErr) => {
+      note(commitErr);
+      if (failure) {
+        db.run('ROLLBACK', () => {}); // ends the transaction if it is still open
+        console.error('[Undo Purge] failed:', failure.message);
+        return res.status(500).json({ error: 'The purge could not be undone. Try again.' });
+      }
+      if (lastPurgeDetails === undoing) lastPurgeDetails = null;
+      res.json({
+        success: true,
+        restoredCount: restored,
+        message: `Successfully restored ${restored} calls to the map`
+      });
+    });
+  });
 });
 
 // General error handling middleware

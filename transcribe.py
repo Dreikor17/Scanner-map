@@ -11,16 +11,6 @@ import numpy as np
 from pydub import AudioSegment
 from dotenv import load_dotenv
 
-# Import tone detection module
-try:
-    from tone_detect import ToneDetector
-    TONE_DETECTION_AVAILABLE = True
-    logger_temp = logging.getLogger(__name__)
-    logger_temp.info("✓ Tone detection module loaded successfully")
-except ImportError as e:
-    TONE_DETECTION_AVAILABLE = False
-    print(f"WARNING: Tone detection not available: {e}", file=sys.stderr)
-
 # Suppress specific CUDA compatibility warnings for newer GPUs
 warnings.filterwarnings("ignore", message=".*CUDA capability.*not compatible.*")
 warnings.filterwarnings("ignore", message=".*with CUDA capability.*")
@@ -194,26 +184,6 @@ except Exception as e:
     print(error_msg, file=sys.stderr)
     sys.exit(1)
 
-# Initialize tone detector if available
-tone_detector = None
-if TONE_DETECTION_AVAILABLE:
-    try:
-        # Get tone detection configuration from environment or use defaults
-        tone_config = {
-            'tone_a_min_length': float(os.getenv('TWO_TONE_MIN_TONE_LENGTH', '0.85')),
-            'tone_b_min_length': float(os.getenv('TWO_TONE_MAX_TONE_LENGTH', '5.0')),
-            'matching_threshold': float(os.getenv('TWO_TONE_DETECTION_THRESHOLD', '2.5')),
-            'fe_freq_band': os.getenv('TWO_TONE_FREQUENCY_BAND', '200,3000'),
-            'two_tone_bw_hz': int(os.getenv('TWO_TONE_BANDWIDTH_HZ', '25')),
-            'two_tone_min_pair_separation_hz': int(os.getenv('TWO_TONE_MIN_PAIR_SEPARATION_HZ', '40')),
-            'time_resolution_ms': int(os.getenv('TWO_TONE_TIME_RESOLUTION_MS', '50'))
-        }
-        tone_detector = ToneDetector(tone_config)
-        logger.info("✓ Tone detector initialized with configuration")
-    except Exception as e:
-        logger.warning(f"Failed to initialize tone detector: {e}")
-        tone_detector = None
-
 # Signal that the model is loaded and ready
 print(json.dumps({"ready": True}))
 sys.stdout.flush()
@@ -233,7 +203,12 @@ while True:
             last_heartbeat = current_time
         
         # Read command from stdin with timeout handling
-        line = sys.stdin.readline().strip()
+        raw = sys.stdin.readline()
+        if raw == '':
+            # The input closed (Scanner Map stopped), so stop too. Before,
+            # this went round at 100% CPU for good.
+            break
+        line = raw.strip()
         if not line:
             continue
 
@@ -281,40 +256,6 @@ while True:
                     error_detail = f"Error processing audio buffer: {str(e)}"
             else:
                 error_detail = "Invalid command format: missing 'path' or 'audio_data_base64'."
-        elif command.get('command') == 'detect_tones':
-            # Handle tone detection command
-            if not TONE_DETECTION_AVAILABLE or not tone_detector:
-                error_detail = "Tone detection is not available. Please install icad-tone-detection."
-            elif 'path' in command:
-                audio_file_path = command['path']
-                if not os.path.isfile(audio_file_path):
-                    error_detail = f"Audio file does not exist: {audio_file_path}"
-                else:
-                    # Process tone detection immediately and return result
-                    logger.info(f"Processing tone detection request ID: {request_id} for file: {audio_file_path}")
-                    try:
-                        detection_result = tone_detector.detect_tones_in_file(audio_file_path)
-                        detected_tones = tone_detector.get_detected_tones(detection_result)
-                        
-                        response = {
-                            "id": request_id,
-                            "has_two_tone": detection_result.get('has_two_tone', False),
-                            "detected_tones": detected_tones,
-                            "file_path": audio_file_path
-                        }
-                        
-                        if 'error' in detection_result:
-                            response['error'] = detection_result['error']
-                        
-                        logger.info(f"Tone detection completed for ID {request_id}: {response['has_two_tone']}")
-                        print(json.dumps(response))
-                        sys.stdout.flush()
-                        continue  # Skip the transcription processing section
-                        
-                    except Exception as e:
-                        error_detail = f"Error during tone detection: {str(e)}"
-            else:
-                error_detail = "Tone detection requires 'path' parameter."
         else:
              error_detail = f"Invalid command: {command.get('command')}"
 

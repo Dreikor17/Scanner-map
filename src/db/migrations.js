@@ -96,6 +96,8 @@ function runMigrations(db) {
         // index will be created on a later run once tables exist.
         if (--pending === 0) {
           // Add nullable columns separately (ALTER TABLE errors if column exists).
+          // category: the AI's one-word kind of call (older databases lack it).
+          addColumnIfMissing(db, 'transcriptions', 'category', 'TEXT', () => {
           addColumnIfMissing(db, 'transcriptions', 'storage_key', 'TEXT', () => {
             addColumnIfMissing(db, 'transcriptions', 'storage_mode', 'TEXT', () => {
               addColumnIfMissing(db, 'transcriptions', 'system', 'TEXT', () => {
@@ -115,6 +117,7 @@ function runMigrations(db) {
                 });
               });
             });
+          });
           });
         }
       };
@@ -248,4 +251,4 @@ function migrateTalkGroupsToComposite(db, cb) {
   });
 }
 
-module.exports = { runMigrations };
+module.exports = { runMigrations, addColumnIfMissing };

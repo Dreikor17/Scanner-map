@@ -29,7 +29,9 @@ const {
   // --- NEW: Python Command Override ---
   PYTHON_COMMAND,
   // --- NEW: Auto-update Control ---
-  AUTO_UPDATE_PYTHON_PACKAGES = 'true',
+  // Off unless set to true (as .env.example says): installs and upgrades
+  // Python packages at every start.
+  AUTO_UPDATE_PYTHON_PACKAGES = 'false',
   // --- NEW: ICAD Transcription Env Vars ---
   ICAD_URL,
   ICAD_PROFILE,
@@ -115,10 +117,13 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const bcrypt = require('bcryptjs');
-const { createStorage, isDbMode, buildKey } = require('./src/storage');
+const { createStorage, isDbMode } = require('./src/storage');
 const { runMigrations } = require('./src/db/migrations');
 const incidents = require('./src/incidents');
 const pageTones = require('./src/tones/pageTones');
+// Words Whisper gets wrong ("Czech person" for "check person"), put right
+// as each call's text comes back.
+const { fixHeardWords } = require('./src/transcriptFixes');
 // Once an admin password is set the admin account exists (and guards Settings).
 const HAS_ADMIN_PASSWORD = !!(WEBSERVER_PASSWORD && String(WEBSERVER_PASSWORD).trim());
 // PAGE_TONES: cut (default) | quiet | off. See src/tones/pageTones.js.
@@ -128,17 +133,13 @@ const { v4: uuidv4 } = require('uuid');
 const busboy = require('busboy');
 const sqlite3 = require('sqlite3').verbose();
 const { spawn } = require('child_process');
-const { Readable } = require('stream');
 const fetch = require('node-fetch');
 const winston = require('winston');
 const rootLogFiles = require('./src/rootLogFiles');
 const moment = require('moment-timezone');
-const TALK_GROUPS = {};
 const readline = require('readline');
 const FormData = require('form-data');
 const csv = require('csv-parser');
-const http = require('http');
-const socketIo = require('socket.io');
 const crypto = require('crypto');
 const SUMMARY_INTERVAL = 10 * 60 * 1000; // Changed from 5 to 10 minutes in milliseconds
 let lastSummaryUpdate = 0;
@@ -253,7 +254,6 @@ const PRIORITY_QUEUE_THRESHOLD = 30; // Start prioritizing newer items
 
 // Two-Tone Detection System
 let twoToneQueue = []; // Queue to track calls after two-tone detection
-let pendingToneDetections = new Map(); // Track ongoing tone detections
 let lastTwoToneTime = 0; // Timestamp of last detected two-tone
 let lastDetectedToneGroup = null; // Talk group where last tone was detected
 
@@ -441,45 +441,6 @@ function cleanStaleQueueEntries() {
   }
 }
 
-function detectTwoTone(audioFilePath, transcriptionId, talkGroupID, callback) {
-  // For non-local modes, use a separate Python process for tone detection
-  if (effectiveTranscriptionMode !== 'local') {
-    logger.info(`Using standalone tone detection for ${effectiveTranscriptionMode} mode`);
-    return detectTwoToneStandalone(audioFilePath, transcriptionId, talkGroupID, callback);
-  }
-  
-  if (!transcriptionProcess) {
-    logger.error('Transcription process not available for tone detection');
-    if (callback) callback(false, null);
-    return;
-  }
-  
-  const requestId = uuidv4();
-  pendingToneDetections.set(requestId, {
-    transcriptionId,
-    talkGroupID,
-    audioFilePath,
-    callback,
-    startTime: Date.now()
-  });
-  
-  logger.info(`Starting tone detection for ID ${transcriptionId} (request: ${requestId})`);
-  
-  const toneDetectionPayload = {
-    command: 'detect_tones',
-    id: requestId,
-    path: audioFilePath
-  };
-  
-  try {
-    transcriptionProcess.stdin.write(JSON.stringify(toneDetectionPayload) + '\n');
-  } catch (error) {
-    logger.error(`Error sending tone detection command: ${error.message}`);
-    pendingToneDetections.delete(requestId);
-    if (callback) callback(false, error);
-  }
-}
-
 // *** NEW: Queue-based tone detection to prevent race conditions ***
 function detectTwoToneQueued(audioFilePath, transcriptionId, talkGroupID, callback) {
   // Pager tones already found (and cut) on arrival are not in the audio any more: use those.
@@ -656,56 +617,6 @@ function detectTwoToneStandalone(audioFilePath, transcriptionId, talkGroupID, ca
   }
 }
 
-function handleLocalToneDetectionResult(result) {
-  const requestId = result.id;
-  const pendingDetection = pendingToneDetections.get(requestId);
-  
-  if (!pendingDetection) {
-    logger.warn(`Received tone detection result for unknown request: ${requestId}`);
-    return;
-  }
-  
-  pendingToneDetections.delete(requestId);
-  
-  const { transcriptionId, talkGroupID, callback } = pendingDetection;
-  const hasTwoTone = result.has_two_tone || false;
-  const detectedTones = result.detected_tones || [];
-  
-  logger.info(`Tone detection result for ID ${transcriptionId}: ${hasTwoTone} (${detectedTones.length} tones)`);
-  
-  if (hasTwoTone) {
-    lastTwoToneTime = Date.now();
-    lastDetectedToneGroup = talkGroupID; // Store which talk group had the tone
-    logger.info(`Tone detected on TG ${talkGroupID}! Next ${TWO_TONE_QUEUE_SIZE_VALUE} calls from this talk group will be checked for addresses`);
-    
-    // Log detected tone frequencies
-    detectedTones.forEach((tone, index) => {
-      if (tone.tone_a && tone.tone_b) {
-        logger.info(`  Tone ${index + 1}: ${tone.tone_a?.toFixed(1)}Hz → ${tone.tone_b?.toFixed(1)}Hz`);
-      } else if (tone.detected) {
-        // Handle both single tones and two-tone arrays
-        if (Array.isArray(tone.detected)) {
-          // Two-tone sequence with array format [freq1, freq2]
-          const freq1 = tone.detected[0]?.toFixed(1);
-          const freq2 = tone.detected[1]?.toFixed(1);
-          const length1 = tone.tone_a_length ? `${tone.tone_a_length.toFixed(1)}s` : '';
-          const length2 = tone.tone_b_length ? `${tone.tone_b_length.toFixed(1)}s` : '';
-          logger.info(`  Tone ${index + 1}: ${freq1}Hz (${length1}) → ${freq2}Hz (${length2})`);
-        } else {
-          // Single frequency (long tone)
-          logger.info(`  Tone ${index + 1}: ${tone.detected?.toFixed(1)}Hz (${tone.length?.toFixed(1)}s)`);
-        }
-      } else if (tone.frequency) {
-        logger.info(`  Pulse ${index + 1}: ${tone.frequency?.toFixed(1)}Hz`);
-      }
-    });
-  }
-  
-  if (callback) {
-    callback(hasTwoTone, detectedTones);
-  }
-}
-
 // Whitelist patterns for console INFO messages
 const allowedPatterns = [
   // Core dispatch information
@@ -721,6 +632,7 @@ const allowedPatterns = [
   /^Loaded \d+ talk groups from environment variables$/,
   /^Using upload directory: .+$/,
   /^Loaded \d+ API keys.$/,
+  /^Reloaded \d+ API keys /,
   /^Starting persistent transcription process \(local mode\)...$/,
   /^Local transcription process spawned, waiting for ready signal...$/,
   /^Local transcription service ready$/,
@@ -728,10 +640,6 @@ const allowedPatterns = [
   /^Connected to SQLite database.$/,
   /^Using talk groups from environment variables. Found \d+ talk groups$/,
   /^Loaded \d+ talk groups for geocoding$/,
-  /^Logged in as .+!$/,
-  /^Started refreshing application \(\/\) commands.$/,
-  /^Successfully reloaded application \(\/\) commands.$/,
-  /^Summary channel is ready.$/,
   /^Initializing local transcription process...$/,
   /^Transcription mode set to 'remote'/,
   /^FATAL: TRANSCRIPTION_MODE is remote, but FASTER_WHISPER_SERVER_URL is not set!/,
@@ -746,10 +654,6 @@ const allowedPatterns = [
   // /^Initiating transcription for/, // <--- COMMENTED OUT THIS LINE
   // /^Updated DB transcription for ID/,
   // /^Successfully processed:/,
-  // /^Sent alert message/,
-  // /^Playing audio for talk group/,
-  // /^Updated summary embed message/,
-  // /^Created new summary embed message/,
   // /^Requesting remote model:/,
   // /^Sending remote transcription request for/,
   // /^Received remote transcription for/,
@@ -1089,6 +993,7 @@ function initializeDatabase() {
           last_activity DATETIME DEFAULT CURRENT_TIMESTAMP,
           ip_address TEXT,
           user_agent TEXT,
+          revoked INTEGER NOT NULL DEFAULT 0,
           FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         )`, (err) => tableCreated(err, 'sessions'));
       }
@@ -1166,6 +1071,26 @@ function createAdminUser() {
   });
 }
 
+// The map server runs as a child process. If it stops on its own it is
+// started again (before, the map stayed down while calls kept coming in):
+// after 5 s, then longer each time it stops again within 10 minutes (60 s at most).
+let shuttingDown = false;
+let webserverStops = [];
+function restartWebserverIfItStops(child) {
+  child.on('exit', (code, signal) => {
+    if (shuttingDown) return;
+    const now = Date.now();
+    webserverStops = webserverStops.filter((t) => now - t < 10 * 60 * 1000);
+    const delay = Math.min(60, 5 * 2 ** webserverStops.length) * 1000;
+    webserverStops.push(now);
+    logger.error(`Map server stopped (code ${code}, signal ${signal}); starting it again in ${delay / 1000} s`);
+    setTimeout(() => {
+      if (shuttingDown) return;
+      startWebserver().catch((e) => logger.error(`Could not restart the map server: ${e.message}`));
+    }, delay);
+  });
+}
+
 // Function to start webserver as child process
 function startWebserver() {
   return new Promise((resolve, reject) => {
@@ -1180,6 +1105,7 @@ function startWebserver() {
       logger.error('Failed to start webserver:', err);
       reject(err);
     });
+    restartWebserverIfItStops(webserverProcess);
 
     // Give the webserver a moment to start
     setTimeout(() => {
@@ -1219,11 +1145,11 @@ async function initializeBot() {
       logger.info('Talkgroups already imported, skipping CSV import.');
     }
 
-    // Step 4: Load talkgroups for geocoding
-    const { loadTalkGroups } = require('./geocoding');
+    // Step 4: Load talkgroups for geocoding (and again every 10 minutes, so
+    // channels added or edited later get their town; see learnTalkGroup too)
     const talkGroups = await loadTalkGroups(db);
-    Object.assign(TALK_GROUPS, talkGroups);
-    logger.info(`Loaded ${Object.keys(TALK_GROUPS).length} talk groups for geocoding`);
+    logger.info(`Loaded ${Object.keys(talkGroups).length} talk groups for geocoding`);
+    setInterval(reloadGeocodingTalkGroups, 10 * 60 * 1000);
 
     // Step 5: Load API keys
     loadApiKeys();
@@ -1252,7 +1178,7 @@ async function initializeBot() {
 // --- END INITIALIZATION FUNCTIONS ---
 
 // Import the geocoding module
-const { extractAddress, geocodeAddress, hyperlinkAddress, loadTalkGroups } = require('./geocoding');
+const { extractAddress, geocodeAddress, loadTalkGroups } = require('./geocoding');
 
 // Express app setup
 const app = express();
@@ -1262,7 +1188,6 @@ const PORT_NUM = parseInt(PORT, 10);
 const UPLOAD_DIR = path.join(__dirname, 'audio');
 let transcriptionQueue = [];
 let activeTranscriptions = 0;
-let isBootComplete = false;
 let transcriptionProcess = null;
 let isProcessingTranscription = false;
 let currentTranscriptionId = null; // Track current transcription for timeout
@@ -1304,6 +1229,7 @@ const loadApiKeys = () => {
     if (fs.existsSync(API_KEY_FILE)) {
       const data = fs.readFileSync(API_KEY_FILE, 'utf8');
       apiKeys = JSON.parse(data);
+      forgetCheckedKeys();
       logger.info(`Loaded ${apiKeys.length} API keys.`);
     } else {
       logger.warn('API key file not found. This should have been created during initialization.');
@@ -1315,19 +1241,80 @@ const loadApiKeys = () => {
   }
 };
 
+// Keys made or replaced in Settings are used at once (before, only after a
+// restart, and a replaced key kept working until then). A file that cannot
+// be read at that moment keeps the keys in use.
+if (API_KEY_FILE) fs.watchFile(API_KEY_FILE, { interval: 3000 }, (curr, prev) => {
+  if (curr.mtimeMs === prev.mtimeMs || !curr.mtimeMs) return;
+  try {
+    const fresh = JSON.parse(fs.readFileSync(API_KEY_FILE, 'utf8'));
+    if (!Array.isArray(fresh)) throw new Error('not a list of keys');
+    apiKeys = fresh;
+    forgetCheckedKeys();
+    logger.info(`Reloaded ${apiKeys.length} API keys (the key file changed).`);
+  } catch (e) {
+    logger.warn(`Could not reload API keys, keeping the current ones: ${e.message}`);
+  }
+});
+
+// An upload over this size is refused (real call recordings are well under
+// 1 MB). Before, any size was read into memory before the key was checked.
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+// Upload keys. Checking a key runs a slow bcrypt comparison per stored key, so
+// a key's answer is remembered by its fingerprint for 10 minutes, right or
+// wrong (loadApiKeys forgets them when the key file changes). Each address may
+// try 20 different wrong keys in 10 minutes; after that it gets 429 until the
+// 10 minutes are up. One stale key sent over and over counts once, so a
+// misconfigured recorder never shuts anyone out.
+const KEY_MEMORY_MS = 10 * 60 * 1000;
+const WRONG_KEY_LIMIT = 20;
+const verifiedKeys = new Map(); // key fingerprint -> { apiKey, until }
+const wrongKeyFingerprints = new Map(); // key fingerprint -> until
+const wrongKeysByAddress = new Map(); // address -> Map(key fingerprint -> when)
+const forgetCheckedKeys = () => {
+  verifiedKeys.clear();
+  wrongKeyFingerprints.clear();
+};
+const keyFingerprint = (key) => crypto.createHash('sha256').update(String(key)).digest('hex');
+const wrongKeysFrom = (address) => {
+  const seen = wrongKeysByAddress.get(address);
+  if (!seen) return 0;
+  const cutoff = Date.now() - KEY_MEMORY_MS;
+  for (const [fingerprint, when] of seen) if (when < cutoff) seen.delete(fingerprint);
+  if (!seen.size) wrongKeysByAddress.delete(address);
+  return seen.size;
+};
+
 // Helper Functions
-const validateApiKey = async (key) => {
-  //logger.info(`Validating API key: ${key.substring(0, 3)}...`);
+// Returns the key's entry, null for a wrong or disabled key, or 'too-many'.
+const validateApiKey = async (key, address) => {
+  const now = Date.now();
+  const fingerprint = keyFingerprint(key);
+  const known = verifiedKeys.get(fingerprint);
+  if (known && known.until > now && apiKeys.includes(known.apiKey) && !known.apiKey.disabled) return known.apiKey;
+  if ((wrongKeyFingerprints.get(fingerprint) || 0) > now) return null;
+  if (address && wrongKeysFrom(address) >= WRONG_KEY_LIMIT) return 'too-many';
   for (let apiKey of apiKeys) {
     if (!apiKey.disabled) {
       const match = await bcrypt.compare(key, apiKey.key);
       if (match) {
-        //logger.info('API key validation successful');
+        if (verifiedKeys.size > 100) verifiedKeys.clear();
+        verifiedKeys.set(fingerprint, { apiKey, until: now + KEY_MEMORY_MS });
         return apiKey;
       }
     }
   }
   logger.error('API key validation failed');
+  if (wrongKeyFingerprints.size > 10000) wrongKeyFingerprints.clear();
+  wrongKeyFingerprints.set(fingerprint, now + KEY_MEMORY_MS);
+  if (address) {
+    if (!wrongKeysByAddress.has(address)) {
+      if (wrongKeysByAddress.size > 10000) wrongKeysByAddress.clear();
+      wrongKeysByAddress.set(address, new Map());
+    }
+    wrongKeysByAddress.get(address).set(fingerprint, now);
+  }
   return null;
 };
 
@@ -1430,7 +1417,7 @@ app.post('/api/call-upload', (req, res) => {
   // Create a very simple test request detector
   if (req.headers['user-agent'] === 'sdrtrunk') {
     // Set up a parser just for SDRTrunk requests
-    const bb = busboy({ headers: req.headers });
+    const bb = busboy({ headers: req.headers, limits: { fileSize: MAX_UPLOAD_BYTES } });
     let isTestRequest = false;
     let hasFields = false;
     let hasFile = false;
@@ -1463,6 +1450,10 @@ app.post('/api/call-upload', (req, res) => {
       // A cut-off upload ends its file part with an error as well: without a
       // listener here that error ended the app. The parser's 'error' answers it.
       file.on('error', () => {});
+      file.on('limit', () => {
+        logger.warn(`Upload refused: recording over ${MAX_UPLOAD_BYTES / 1048576} MB (${info.filename})`);
+        sendResponse(413, 'Recording too large.');
+      });
       hasFile = true;
       fileInfo = { originalFilename: info.filename };
       
@@ -1521,7 +1512,10 @@ app.post('/api/call-upload', (req, res) => {
       }
       
       try {
-        const apiKey = await validateApiKey(fields.key);
+        const apiKey = await validateApiKey(fields.key, req.ip);
+        if (apiKey === 'too-many') {
+          return sendResponse(429, 'Too many wrong API keys from this address. Try again later.');
+        }
         if (!apiKey) {
           return sendResponse(401, 'Invalid or disabled API key.');
         }
@@ -1570,7 +1564,7 @@ app.post('/api/call-upload', (req, res) => {
     // Handle TrunkRecorder or other uploads
     const bb = busboy({
       headers: req.headers,
-      limits: { fileSize: 2 * 1024 * 1024 * 1024 }
+      limits: { fileSize: MAX_UPLOAD_BYTES }
     });
     
     let fields = {};
@@ -1590,6 +1584,11 @@ app.post('/api/call-upload', (req, res) => {
       // A cut-off upload ends its file part with an error as well: without a
       // listener here that error ended the app. The parser's 'error' answers it.
       file.on('error', () => { uploadFailed = true; });
+      file.on('limit', () => {
+        uploadFailed = true;
+        logger.warn(`Upload refused: recording over ${MAX_UPLOAD_BYTES / 1048576} MB (${info.filename})`);
+        sendResponse(413, 'Recording too large.');
+      });
       fileInfo = { originalFilename: info.filename };
       
       if (isIgnoredFileType(info.filename)) {
@@ -1817,7 +1816,10 @@ app.post('/api/call-upload', (req, res) => {
       }
       
       try {
-        const apiKey = await validateApiKey(fields.key);
+        const apiKey = await validateApiKey(fields.key, req.ip);
+        if (apiKey === 'too-many') {
+          return sendResponse(429, 'Too many wrong API keys from this address. Try again later.');
+        }
         if (!apiKey) {
           return sendResponse(401, 'Invalid or disabled API key.');
         }
@@ -1926,34 +1928,6 @@ app.post('/api/call-upload', (req, res) => {
   }
 });
 
-app.get('/audio/:id', (req, res) => {
-  const audioId = req.params.id;
-  db.get('SELECT audio_data, transcription_id FROM audio_files WHERE transcription_id = ?', [audioId], (err, row) => {
-    if (err) {
-      logger.error('Error fetching audio:', err);
-      return res.status(500).send('Error fetching audio');
-    }
-    if (!row) {
-      return res.status(404).send('Audio not found');
-    }
-    
-    // Get the file extension from the original file path
-    db.get('SELECT audio_file_path FROM transcriptions WHERE id = ?', [row.transcription_id], (err, pathRow) => {
-      // Set the appropriate content type based on file extension
-      const filePath = pathRow ? pathRow.audio_file_path : '';
-      const extension = path.extname(filePath).toLowerCase();
-      
-      if (extension === '.m4a') {
-        res.set('Content-Type', 'audio/mp4');
-      } else {
-        res.set('Content-Type', 'audio/mpeg');
-      }
-      
-      res.send(row.audio_data);
-    });
-  });
-});
-
 // Function to start the transcription process
 // Function to start the transcription process
 async function startTranscriptionProcess() {
@@ -2007,11 +1981,9 @@ async function startTranscriptionProcess() {
     // Already resolved to a detected .venv above.
   } else {
     // Try different Python commands to find the right version
-    // On Windows, also try the full path to Python 3.12
     const pythonCommands = [
       'python3.12', 
       'python3', 
-      'C:\\Users\\maste\\AppData\\Local\\Programs\\Python\\Python312\\python.exe',
       'python'
     ];
     
@@ -2093,8 +2065,7 @@ async function startTranscriptionProcess() {
         const commands = [
           // Try CUDA first (most common for transcription)
           `${cmd} -m pip install --upgrade pip`,
-          // Try PyTorch nightly first for better RTX 5090 support, fallback to stable
-          `${cmd} -m pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/cu121 || ${cmd} -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121`,
+          `${cmd} -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121`,
           `${cmd} -m pip install faster-whisper>=0.10.0`,
           `${cmd} -m pip install pydub>=0.25.0`,
           `${cmd} -m pip install python-dotenv>=1.0.0`,
@@ -2200,8 +2171,7 @@ async function startTranscriptionProcess() {
         
         const updateCommands = [
           `${cmd} -m pip install --upgrade pip`,
-          // Try PyTorch nightly first for better RTX 5090 support, fallback to stable
-          `${cmd} -m pip install --upgrade --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/cu121 || ${cmd} -m pip install --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121`,
+          `${cmd} -m pip install --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121`,
           `${cmd} -m pip install --upgrade faster-whisper`,
           `${cmd} -m pip install --upgrade pydub`,
           `${cmd} -m pip install --upgrade python-dotenv`,
@@ -2321,15 +2291,19 @@ async function startTranscriptionProcess() {
     transcriptionProcess = null;
     return;
   }
+  // This worker, for the handlers below: when one of them runs, the global may
+  // already point at a newer worker.
+  const worker = transcriptionProcess;
+  // Writing to a worker that has just stopped raises an error on its input;
+  // unhandled, that ended the app.
+  worker.stdin.on('error', (err) => logger.warn(`Local transcription process input closed: ${err.message}`));
 
   // Set up process error handling first
   transcriptionProcess.on('error', (err) => {
     logger.error(`Failed to start local transcription process: ${err.message}`);
+    if (transcriptionProcess !== worker) return; // already replaced
     cleanupTranscriptionProcess();
-    if (effectiveTranscriptionMode === 'local') {
-        logger.info('Will attempt to restart local transcription process in 10 seconds due to spawn error...');
-        setTimeout(startTranscriptionProcess, 10000);
-    }
+    if (effectiveTranscriptionMode === 'local') restartTranscriptionWorkerLater('it could not start');
   });
 
   // Create interface to read line-by-line from stdout
@@ -2361,10 +2335,6 @@ async function startTranscriptionProcess() {
         // Heartbeat received - process is alive during radio silence
         logger.debug(`Transcription process heartbeat received (${new Date(response.timestamp * 1000).toLocaleTimeString()})`);
         // Activity is already updated above, no need to do anything else
-      } else if (response.id && response.has_two_tone !== undefined) {
-        // Handle tone detection result
-        logger.info(`Received tone detection result for ID: ${response.id}`);
-        handleLocalToneDetectionResult(response);
       } else if (response.id && response.transcription !== undefined) {
         logger.info(`Received local transcription for ID: ${response.id}`);
 
@@ -2488,6 +2458,13 @@ async function startTranscriptionProcess() {
 
   // Handle process exit with cleanup and better diagnostics
   transcriptionProcess.on('close', (code, signal) => {
+    clearTimeout(readyTimeout); // a stale timer must not stop a later worker
+    // Stopped on purpose (health check, ready timeout, shutdown): whoever
+    // stopped it decides what happens next.
+    if (transcriptionProcess !== worker) {
+      logger.info(`Local transcription process ${worker.pid} stopped (code ${code}, signal ${signal})`);
+      return;
+    }
     logger.error(`Local transcription process exited with code ${code}, signal: ${signal}`);
     
     // More specific error handling based on exit conditions
@@ -2495,41 +2472,29 @@ async function startTranscriptionProcess() {
       logger.error(`Python process was killed by signal: ${signal}`);
     } else if (code === 1) {
       logger.error('Python process exited with error code 1 - likely a Python runtime error');
-    } else if (code === null) {
-      logger.error('Python process exited unexpectedly (code null) - likely crashed during startup');
-      logger.error('This usually indicates missing dependencies or environment issues');
       logger.error('Check that Python, faster-whisper, torch, and other dependencies are properly installed');
     }
     
     cleanupTranscriptionProcess();
-
-    // Only restart if not too many recent failures
-    if (effectiveTranscriptionMode === 'local') {
-      if (code === null) {
-        // For null exit codes (startup crashes), wait longer and provide guidance
-        logger.error('STARTUP CRASH DETECTED - Will NOT automatically restart to prevent loop');
-        logger.error('Please check Python environment and dependencies manually');
-        logger.error('Run "python transcribe.py" manually to see the full error');
-      } else {
-        logger.info('Will attempt to restart local transcription process in 15 seconds...');
-        setTimeout(startTranscriptionProcess, 15000);
-      }
-    }
+    if (effectiveTranscriptionMode === 'local') restartTranscriptionWorkerLater('it stopped');
   });
 
   logger.info('🔄 Python transcription process started, loading AI model...');
   logger.info('⏳ Please wait while the large-v3 model loads (this takes 10-30 seconds)...');
   
-  // Add a timeout to detect if Python process never sends ready signal
+  // Add a timeout to detect if Python process never sends ready signal.
+  // 5 minutes: the first start may download the model. A worker that never
+  // gets ready is started again (before, local transcription stayed off).
   const readyTimeout = setTimeout(() => {
-    if (transcriptionProcess && transcriptionProcess.pid) {
-      logger.error('TIMEOUT: Python process started but never sent ready signal after 30 seconds');
+    if (transcriptionProcess === worker) {
+      logger.error('TIMEOUT: Python process started but never sent ready signal after 5 minutes');
       logger.error('This indicates the Python process is stuck during model loading or initialization');
       logger.error('Common causes: GPU memory issues, model download problems, or dependency conflicts');
       logger.error('Try running: python transcribe.py manually to see detailed error output');
       cleanupTranscriptionProcess();
+      if (effectiveTranscriptionMode === 'local') restartTranscriptionWorkerLater('it never got ready');
     }
-  }, 60000); // 60 second timeout for ready signal (increased for busy systems)
+  }, 5 * 60 * 1000);
   
   // Clear the timeout when we receive any valid JSON response (including ready signal)
   const originalHandler = rl.listeners('line')[0];
@@ -2551,6 +2516,22 @@ async function startTranscriptionProcess() {
       originalHandler(line);
     });
   }
+}
+
+// A worker that stops by itself is started again after 15 s, unless it has
+// stopped 4 times within 15 minutes: then it stays off (see the log), so a
+// broken Python setup does not loop forever.
+let transcriptionWorkerStops = [];
+function restartTranscriptionWorkerLater(why) {
+  const now = Date.now();
+  transcriptionWorkerStops = transcriptionWorkerStops.filter((t) => now - t < 15 * 60 * 1000);
+  transcriptionWorkerStops.push(now);
+  if (transcriptionWorkerStops.length >= 4) {
+    logger.error(`Local transcription stopped ${transcriptionWorkerStops.length} times in 15 minutes (${why}); not starting it again. Run "python transcribe.py" by hand to see the error, then restart Scanner Map.`);
+    return;
+  }
+  logger.info(`Will attempt to restart local transcription process in 15 seconds (${why})...`);
+  setTimeout(startTranscriptionProcess, 15000);
 }
 
 // Helper function to cleanup transcription process and state
@@ -2627,14 +2608,10 @@ function startProcessHealthCheck() {
         setTimeout(startTranscriptionProcess, 5000);
       }
       return;
-    } else if (timeSinceActivity > 1800000) { // 30 minutes with no activity at all (safety net)
-      logger.warn(`Very long radio silence detected (30+ minutes). Performing health check restart as precaution...`);
-      cleanupTranscriptionProcess();
-      if (effectiveTranscriptionMode === 'local') {
-        setTimeout(startTranscriptionProcess, 5000);
-      }
-      return;
     }
+    // Quiet time with nothing queued is radio silence, not a problem. (The
+    // worker was restarted after every 30 quiet minutes, because it can only
+    // send its "still alive" line between requests.)
     
     // High-volume system monitoring
     if (queueSize > QUEUE_DRAIN_THRESHOLD && !queueWarningLogged) {
@@ -2768,6 +2745,24 @@ function retryTranscription(transcribe, filePath, callback, attempt, why) {
   return true;
 }
 
+// At most MAX_CONCURRENT_TRANSCRIPTIONS requests (default 3) go to the
+// transcription server at once; the others wait here for a free slot. Sending
+// a whole burst at once ran the later ones out of time in the server's queue.
+let transcriptionSlotsBusy = 0;
+const transcriptionSlotWaiters = [];
+function takeTranscriptionSlot() {
+  if (transcriptionSlotsBusy < MAX_CONCURRENT_TRANSCRIPTIONS_VALUE) {
+    transcriptionSlotsBusy++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => transcriptionSlotWaiters.push(resolve));
+}
+function giveBackTranscriptionSlot() {
+  const next = transcriptionSlotWaiters.shift();
+  if (next) next(); // the slot goes straight to the next request
+  else transcriptionSlotsBusy--;
+}
+
 // *** NEW FUNCTION for Remote Transcription ***
 async function transcribeAudioRemotely(filePath, callback, attempt = 1) {
   let timeoutId = null; // cleared when the request ends, however it ends
@@ -2800,6 +2795,9 @@ async function transcribeAudioRemotely(filePath, callback, attempt = 1) {
   }
 
 
+  // Wait for a free slot (see takeTranscriptionSlot); the time limit below
+  // starts when the request is actually sent.
+  await takeTranscriptionSlot();
   try {
     const form = new FormData();
     form.append('file', fs.createReadStream(filePath));
@@ -2841,9 +2839,9 @@ async function transcribeAudioRemotely(filePath, callback, attempt = 1) {
 
     fetchOptions.signal = controller.signal; // Assign the signal
 
+    // The time limit stays on while the answer is read (cleared in finally):
+    // a server that stalls halfway through its answer no longer hangs the call.
     const response = await fetch(apiEndpoint, fetchOptions);
-
-    clearTimeout(timeoutId); // Clear the timeout if fetch completes
 
     if (!response.ok) {
       let errorBody = `Status: ${response.status} ${response.statusText}`;
@@ -2877,6 +2875,9 @@ async function transcribeAudioRemotely(filePath, callback, attempt = 1) {
         if (retryTranscription(transcribeAudioRemotely, filePath, callback, attempt, error.message)) return;
         if (callback) callback(""); // Indicate failure on other errors
      }
+  } finally {
+    clearTimeout(timeoutId);
+    giveBackTranscriptionSlot();
   }
 }
 
@@ -2896,6 +2897,9 @@ async function transcribeWithOpenAIAPI(filePath, callback, attempt = 1) {
     return;
   }
 
+  // Wait for a free slot (see takeTranscriptionSlot); the time limit below
+  // starts when the request is actually sent.
+  await takeTranscriptionSlot();
   try {
     const form = new FormData();
     form.append('file', fs.createReadStream(filePath));
@@ -2940,7 +2944,7 @@ async function transcribeWithOpenAIAPI(filePath, callback, attempt = 1) {
          signal: controller.signal
     });
 
-    clearTimeout(timeoutId);
+    // The time limit stays on while the answer is read (cleared in finally).
 
     if (!response.ok) {
       let errorBody = `Status: ${response.status} ${response.statusText}`;
@@ -2972,6 +2976,9 @@ async function transcribeWithOpenAIAPI(filePath, callback, attempt = 1) {
         if (retryTranscription(transcribeWithOpenAIAPI, filePath, callback, attempt, error.message)) return;
         if (callback) callback("");
      }
+  } finally {
+    clearTimeout(timeoutId);
+    giveBackTranscriptionSlot();
   }
 }
 
@@ -2991,6 +2998,9 @@ async function transcribeWithICADAPI(filePath, callback, attempt = 1) {
     return;
   }
 
+  // Wait for a free slot (see takeTranscriptionSlot); the time limit below
+  // starts when the request is actually sent.
+  await takeTranscriptionSlot();
   try {
     const form = new FormData();
     form.append('file', fs.createReadStream(filePath));
@@ -3033,7 +3043,7 @@ async function transcribeWithICADAPI(filePath, callback, attempt = 1) {
          signal: controller.signal
     });
 
-    clearTimeout(timeoutId);
+    // The time limit stays on while the answer is read (cleared in finally).
 
     if (!response.ok) {
       let errorBody = `Status: ${response.status} ${response.statusText}`;
@@ -3065,6 +3075,9 @@ async function transcribeWithICADAPI(filePath, callback, attempt = 1) {
         if (retryTranscription(transcribeWithICADAPI, filePath, callback, attempt, error.message)) return;
         if (callback) callback("");
      }
+  } finally {
+    clearTimeout(timeoutId);
+    giveBackTranscriptionSlot();
   }
 }
 
@@ -3083,6 +3096,20 @@ function normalizeSystemLabel(s) {
 // most every 10 minutes, so one cleared in Settings comes back on its own.
 const learnedTalkGroups = new Map(); // "system:id" -> last checked (ms)
 const LEARN_RECHECK_MS = 10 * 60 * 1000;
+
+// Channel info for the address lookup (town, county) is loaded at start and
+// reloaded every 10 minutes, and 10 s after a new channel is learned.
+let talkGroupReloadTimer = null;
+function reloadGeocodingTalkGroups() {
+  loadTalkGroups(db).catch((e) => logger.warn(`Could not reload talk groups for geocoding: ${e.message}`));
+}
+function reloadGeocodingTalkGroupsSoon() {
+  if (talkGroupReloadTimer) return;
+  talkGroupReloadTimer = setTimeout(() => {
+    talkGroupReloadTimer = null;
+    reloadGeocodingTalkGroups();
+  }, 10000);
+}
 
 function learnTalkGroup({ talkGroupID, systemName, talkGroupName, talkGroupTag, talkGroupGroup }) {
   const id = String(talkGroupID || '').trim();
@@ -3104,6 +3131,7 @@ function learnTalkGroup({ talkGroupID, systemName, talkGroupName, talkGroupTag, 
         logger.warn(`Could not save talkgroup ${id}${sys ? ` (${sys})` : ''}: ${err.message}`);
       } else if (this.changes) {
         logger.info(`New talkgroup: ${id}${sys ? ` on ${sys}` : ''} "${clean(talkGroupName) || ''}"`);
+        reloadGeocodingTalkGroupsSoon();
       }
     }
   );
@@ -3257,17 +3285,23 @@ function handleNewAudio(audioData) {
       return;
     }
 
-    db.run(
+    // The map server uses the same database and can hold it for a moment:
+    // a busy database is tried again rather than losing the call.
+    const INSERT_RETRY_DELAYS_MS = [1000, 3000, 10000];
+    const insertCallRow = (attempt) => db.run(
       `INSERT INTO transcriptions (talk_group_id, system, timestamp, transcription, audio_file_path, address, lat, lon, page_tones) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?)`,
       [talkGroupID, normalizeSystemLabel(systemName), unixTimestampSeconds, '', storagePath, // Use the Unix timestamp
        pageTonesFound ? JSON.stringify(pageTonesFound) : null],
       function (err) {
         if (err) {
-          logger.error(`Error inserting initial transcription record for ${filename}:`, err);
-          // If DB insert fails, delete the temp file
-          fs.unlink(tempPath, (errUnlink) => {
-              if (errUnlink) logger.error(`Error deleting temp file after initial insert error ${tempPath}:`, errUnlink);
-          });
+          const delay = INSERT_RETRY_DELAYS_MS[attempt - 1];
+          if ((err.code === 'SQLITE_BUSY' || err.code === 'SQLITE_LOCKED') && delay !== undefined) {
+            logger.warn(`Database busy saving ${filename}; trying again in ${delay / 1000} s`);
+            setTimeout(() => insertCallRow(attempt + 1), delay);
+            return;
+          }
+          // The recording is kept, so the call can still be recovered by hand.
+          logger.error(`Error inserting initial transcription record for ${filename} (recording kept at ${tempPath}):`, err);
           return;
         }
 
@@ -3297,7 +3331,8 @@ function handleNewAudio(audioData) {
         }
 
         // --- NEW: Define function to handle transcription *after* storage is complete ---
-        const afterStorageComplete = (finalPathIfLocal) => { // finalPathIfLocal is null for S3, path string for local
+        // wholeCall: handle a merged call as one recording (its split failed).
+        const afterStorageComplete = (finalPathIfLocal, wholeCall = false) => { // finalPathIfLocal is null for S3, path string for local
 
             // Check if this is a merged call (multiple sources)
             // Also check if srcList exists even if isTrunkRecorder is false (might be mis-detected)
@@ -3313,105 +3348,13 @@ function handleNewAudio(audioData) {
               /* logger.warn(`[MERGED CHECK] No srcList available for ID ${transcriptionId}, skipping merged call detection`); */
             }
             
-            const merged = (isTrunkRecorder || hasSrcList) && isMergedCall(srcList);
+            const merged = !wholeCall && (isTrunkRecorder || hasSrcList) && isMergedCall(srcList);
             logger.info(`[MERGED CHECK] Result for ID ${transcriptionId}: merged=${merged}`);
-            
-            if (merged) {
-              // Handle merged call: split audio and transcribe each segment separately
-              logger.info(`Detected merged call for ID ${transcriptionId}, splitting audio into segments`);
-              logger.info(`srcList: ${srcList ? (typeof srcList === 'string' ? srcList.substring(0, 200) : JSON.stringify(srcList).substring(0, 200)) : 'null'}`);
-              
-              const segmentDefinitions = createSegmentDefinitions(srcList, freqList, source, talkerAlias);
-              
-              if (!segmentDefinitions || segmentDefinitions.length === 0) {
-                logger.warn(`Could not create segment definitions for merged call ${transcriptionId}, falling back to normal processing`);
-                logger.warn(`srcList: ${srcList}, freqList: ${freqList}`);
-                // Fall through to normal processing
-              } else {
-                markCallFinished(transcriptionId); // its segments are handled as a whole
-                logger.info(`Created ${segmentDefinitions.length} segment definitions for merged call ${transcriptionId}`);
-                segmentDefinitions.forEach((seg, idx) => {
-                  logger.info(`Segment ${idx}: ${seg.sourceDisplay} (${seg.sourceId}) from ${seg.startPos}s to ${seg.endPos}s (${seg.errors}E/${seg.spikes}S)`);
-                });
-                // Use the final path for splitting (or tempPath if S3)
-                const audioPathForSplitting = finalPathIfLocal || tempPath;
-                
-                // Split the audio file
-                splitAudioFile(audioPathForSplitting, segmentDefinitions, async (segmentsWithAudio) => {
-                  if (segmentsWithAudio.length === 0) {
-                    logger.error(`Failed to split audio for merged call ${transcriptionId}, falling back to normal processing`);
-                    // Fall through to normal processing - will be handled below
-                    return;
-                  }
-                  
-                  // Sort segments by position since ffmpeg runs in parallel and may complete out of order
-                  segmentsWithAudio.sort((a, b) => (a.startPos || 0) - (b.startPos || 0));
-                  logger.info(`Successfully split audio into ${segmentsWithAudio.length} segments for ID ${transcriptionId} (sorted by position)`);
-                  
-                  // Transcribe each segment separately
-                  const segmentTranscriptions = [];
-                  let completedTranscriptions = 0;
-                  
-                  segmentsWithAudio.forEach((segment, index) => {
-                    // Transcribe this segment
-                    const segmentCallback = (segmentTranscription) => {
-                      completedTranscriptions++;
-                      
-                      if (segmentTranscription) {
-                        segmentTranscriptions.push({
-                          ...segment,
-                          transcription: segmentTranscription
-                        });
-                      }
-                      
-                      // When all segments are transcribed, process them
-                      if (completedTranscriptions === segmentsWithAudio.length) {
-                        processMergedCallSegments(
-                          transcriptionId,
-                          segmentTranscriptions,
-                          talkGroupID,
-                          systemName,
-                          talkGroupName,
-                          talkGroupGroup,
-                          storagePath,
-                          audioPathForSplitting,
-                          tempPath,
-                          finalPathIfLocal
-                        );
-                      }
-                    };
-                    
-                    // Transcribe based on mode (use the same mode as the main call)
-                    const segmentTranscriptionMode = effectiveTranscriptionMode || 'local';
-                    if (segmentTranscriptionMode === 'openai') {
-                      transcribeWithOpenAIAPI(segment.audioPath, segmentCallback);
-                    } else if (segmentTranscriptionMode === 'remote') {
-                      transcribeAudioRemotely(segment.audioPath, segmentCallback);
-                    } else if (segmentTranscriptionMode === 'icad') {
-                      transcribeWithICADAPI(segment.audioPath, segmentCallback);
-                    } else {
-                      // Local mode
-                      transcribeAudio(segment.audioPath, segmentCallback);
-                    }
-                    
-                    // Clean up temp segment file after a delay (give transcription time to read it)
-                    setTimeout(() => {
-                      if (fs.existsSync(segment.audioPath)) {
-                        fs.unlink(segment.audioPath, (err) => {
-                          if (err) logger.warn(`Error deleting temp segment file ${segment.audioPath}: ${err.message}`);
-                        });
-                      }
-                    }, 30000); // 30 second delay
-                  });
-                });
-                
-                return; // Don't process normally for merged calls
-              }
-            }
             
             // Normal processing for non-merged calls (or fallback)
             // Define the common callback for processing transcription results
             const processingCallback = async (transcriptionText) => {
+                transcriptionText = fixHeardWords(transcriptionText);
                 if (!transcriptionText) {
                   // Check if this might be a tone file by looking at the talk group
                   const possibleToneFile = IS_TWO_TONE_MODE_ENABLED && TWO_TONE_TALK_GROUPS.includes(talkGroupID);
@@ -3513,6 +3456,98 @@ function handleNewAudio(audioData) {
               logger.info(`Skipping transcription for ID ${transcriptionId} (TG ${talkGroupID}${systemName ? '/' + systemName : ''}) per TRANSCRIBE_MODE=${TRANSCRIBE_MODE_VALUE}`);
               processingCallback('');
               return;
+            }
+
+            // A merged call (several radios in one recording) is split here, after
+            // the checks above, and each part is transcribed on its own.
+            if (merged) {
+              // Handle merged call: split audio and transcribe each segment separately
+              logger.info(`Detected merged call for ID ${transcriptionId}, splitting audio into segments`);
+              logger.info(`srcList: ${srcList ? (typeof srcList === 'string' ? srcList.substring(0, 200) : JSON.stringify(srcList).substring(0, 200)) : 'null'}`);
+              
+              const segmentDefinitions = createSegmentDefinitions(srcList, freqList, source, talkerAlias);
+              
+              if (!segmentDefinitions || segmentDefinitions.length === 0) {
+                logger.warn(`Could not create segment definitions for merged call ${transcriptionId}, falling back to normal processing`);
+                logger.warn(`srcList: ${srcList}, freqList: ${freqList}`);
+                // Fall through to normal processing
+              } else {
+                logger.info(`Created ${segmentDefinitions.length} segment definitions for merged call ${transcriptionId}`);
+                segmentDefinitions.forEach((seg, idx) => {
+                  logger.info(`Segment ${idx}: ${seg.sourceDisplay} (${seg.sourceId}) from ${seg.startPos}s to ${seg.endPos}s (${seg.errors}E/${seg.spikes}S)`);
+                });
+                // Use the final path for splitting (or tempPath if S3)
+                const audioPathForSplitting = finalPathIfLocal || tempPath;
+                
+                // Split the audio file
+                splitAudioFile(audioPathForSplitting, segmentDefinitions, async (segmentsWithAudio) => {
+                  if (segmentsWithAudio.length === 0) {
+                    logger.error(`Failed to split audio for merged call ${transcriptionId}, transcribing it as one recording`);
+                    afterStorageComplete(finalPathIfLocal, true);
+                    return;
+                  }
+                  markCallFinished(transcriptionId); // its segments are handled as a whole
+                  
+                  // Sort segments by position since ffmpeg runs in parallel and may complete out of order
+                  segmentsWithAudio.sort((a, b) => (a.startPos || 0) - (b.startPos || 0));
+                  logger.info(`Successfully split audio into ${segmentsWithAudio.length} segments for ID ${transcriptionId} (sorted by position)`);
+                  
+                  // Transcribe each segment separately
+                  const segmentTranscriptions = [];
+                  let completedTranscriptions = 0;
+                  
+                  segmentsWithAudio.forEach((segment, index) => {
+                    // Transcribe this segment
+                    const segmentCallback = (segmentTranscription) => {
+                      segmentTranscription = fixHeardWords(segmentTranscription);
+                      // The part's own file is done with once it has its text (retries
+                      // included). A fixed 30 s timer deleted it while still waiting.
+                      fs.unlink(segment.audioPath, (err) => {
+                        if (err && err.code !== 'ENOENT') logger.warn(`Error deleting temp segment file ${segment.audioPath}: ${err.message}`);
+                      });
+                      completedTranscriptions++;
+                      
+                      if (segmentTranscription) {
+                        segmentTranscriptions.push({
+                          ...segment,
+                          transcription: segmentTranscription
+                        });
+                      }
+                      
+                      // When all segments are transcribed, process them
+                      if (completedTranscriptions === segmentsWithAudio.length) {
+                        processMergedCallSegments(
+                          transcriptionId,
+                          segmentTranscriptions,
+                          talkGroupID,
+                          systemName,
+                          talkGroupName,
+                          talkGroupGroup,
+                          storagePath,
+                          audioPathForSplitting,
+                          tempPath,
+                          finalPathIfLocal
+                        );
+                      }
+                    };
+                    
+                    // Transcribe based on mode (use the same mode as the main call)
+                    const segmentTranscriptionMode = effectiveTranscriptionMode || 'local';
+                    if (segmentTranscriptionMode === 'openai') {
+                      transcribeWithOpenAIAPI(segment.audioPath, segmentCallback);
+                    } else if (segmentTranscriptionMode === 'remote') {
+                      transcribeAudioRemotely(segment.audioPath, segmentCallback);
+                    } else if (segmentTranscriptionMode === 'icad') {
+                      transcribeWithICADAPI(segment.audioPath, segmentCallback);
+                    } else {
+                      // Local mode
+                      transcribeAudio(segment.audioPath, segmentCallback);
+                    }
+                  });
+                });
+                
+                return; // Don't process normally for merged calls
+              }
             }
 
             // --- Choose transcription method based on mode ---
@@ -3636,7 +3671,10 @@ function handleNewAudio(audioData) {
         } else {
           const ext = path.extname(storagePath).toLowerCase();
           const contentType = ext === '.m4a' ? 'audio/mp4' : 'audio/mpeg';
-          storage
+          // A failed save is tried twice more; after that the call is kept (its
+          // text and place) without the recording, instead of being deleted.
+          const STORE_RETRY_DELAYS_MS = [5000, 30000];
+          const saveAudio = (attempt) => storage
             .save(storagePath, fileBuffer, contentType)
             .then(() => {
               db.run(
@@ -3659,13 +3697,17 @@ function handleNewAudio(audioData) {
                 // Remote object storage: keep temp file for transcription input.
                 afterStorageComplete(null);
               }
-            })
-            .catch((storeErr) => {
-              logger.error(`Error storing audio for ID ${transcriptionId} (${storage.type}, key ${storagePath}): ${storeErr.message}`);
-              db.run('DELETE FROM transcriptions WHERE id = ?', [transcriptionId], () => {});
-              db.run('DELETE FROM call_radios WHERE transcription_id = ?', [transcriptionId], () => {});
-              fs.unlink(tempPath, () => {});
+            }, (storeErr) => { // (not .catch: an error after a good save must not save again)
+              const delay = STORE_RETRY_DELAYS_MS[attempt - 1];
+              if (delay !== undefined) {
+                logger.warn(`Could not store audio for ID ${transcriptionId} (${storage.type}): ${storeErr.message}; trying again in ${delay / 1000} s`);
+                setTimeout(() => saveAudio(attempt + 1), delay);
+                return;
+              }
+              logger.error(`Error storing audio for ID ${transcriptionId} (${storage.type}, key ${storagePath}): ${storeErr.message}. Keeping the call without its recording.`);
+              afterStorageComplete(STORAGE_IS_LOCAL ? tempPath : null);
             });
+          saveAudio(1);
         }
         // --- End Storage Handling ---
 
@@ -3673,6 +3715,7 @@ function handleNewAudio(audioData) {
 
       } // End of db.run callback for transcriptions insert
     ); // End of db.run call for transcriptions
+    insertCallRow(1);
   }); // End of fs.readFile
 }
 
@@ -3728,7 +3771,7 @@ async function finishInterruptedCalls() {
         const file = [STORAGE_IS_LOCAL ? path.join(storage.baseDir, name) : null, path.join(UPLOAD_DIR, name)]
           .find((candidate) => name && candidate && fs.existsSync(candidate));
         if (tonesOnly || !transcribeByMode || !file || !shouldTranscribe(row.talk_group_id, row.system)) continue;
-        text = await new Promise((resolve) => transcribeByMode(file, (result) => resolve(result || '')));
+        text = await new Promise((resolve) => transcribeByMode(file, (result) => resolve(fixHeardWords(result || ''))));
         if (!text) continue;
         await new Promise((resolve) => updateTranscription(row.id, text, resolve));
       } else if (row.lat != null) {
@@ -4370,16 +4413,6 @@ async function extractAndProcessAddress(id, transcriptionText, talkGroupID, syst
       if (geocodeResult) {
         await updateDatabaseWithCoordinates(id, geocodeResult);
         logger.info(`Successfully geocoded address for ID ${id}: ${geocodeResult.formatted_address}`);
-        
-        // Hyperlink the address that actually appears in the transcript (the
-        // LLM-extracted text), with the geocoded coordinates for the map link.
-        const linkedTranscriptionText = hyperlinkAddress(
-          transcriptionText,
-          extractedAddress,
-          geocodeResult.lat,
-          geocodeResult.lng
-        );
-        await updateTranscriptionWithLinkedText(id, linkedTranscriptionText);
       } else {
         logger.info(`Failed to geocode address for ID ${id}: ${extractedAddress}`);
         await updateDatabaseWithNullCoordinates(id);
@@ -4430,24 +4463,6 @@ async function updateDatabaseWithNullCoordinates(id) {
           reject(err);
         } else {
           logger.info(`Updated transcription ID ${id} with null coordinates`);
-          resolve();
-        }
-      }
-    );
-  });
-}
-
-async function updateTranscriptionWithLinkedText(id, linkedText) {
-  return new Promise((resolve, reject) => {
-    db.run(
-      `UPDATE transcriptions SET transcription = ? WHERE id = ?`,
-      [linkedText, id],
-      (err) => {
-        if (err) {
-          logger.error('Error updating transcription with linked text:', err);
-          reject(err);
-        } else {
-          logger.info(`Updated transcription ID ${id} with linked text`);
           resolve();
         }
       }
@@ -4818,10 +4833,11 @@ Include no other text besides this JSON.`;
           
           // Add a check to verify time distribution
           if (parsedJson.highlights && parsedJson.highlights.length > 0) {
-            const timestamps = parsedJson.highlights.map(h => new Date(h.timestamp).toLocaleTimeString('en-US', {
+            const timestamps = parsedJson.highlights.map(h => new Date(Number(h.timestamp) * 1000).toLocaleTimeString('en-US', {
               hour: 'numeric',
               minute: '2-digit',
-              hour12: true
+              hour12: true,
+              timeZone: TIMEZONE || undefined
             }));
             logger.info(`Highlight timestamps: ${timestamps.join(', ')}`);
           }
@@ -4958,7 +4974,12 @@ function saveSummaryToJson(summary, highlights) {
 
 // Generate the AI summary of recent calls and write it to public/summary.json
 // for the map's summary panel.
+// One summary at a time: a slow AI server used to get a second and third
+// request on top of the first (the check runs every minute).
+let summaryRunning = false;
 async function updateSummary() {
+  if (summaryRunning) return;
+  summaryRunning = true;
   try {
     const transcriptions = await getRecentTranscriptions();
     logger.info(`Found ${transcriptions.length} recent transcriptions for summary spanning past ${LOOKBACK_HOURS} hour(s).`);
@@ -4978,6 +4999,7 @@ async function updateSummary() {
   } catch (error) {
     logger.error('Error updating summary:', error);
   } finally {
+    summaryRunning = false;
     lastSummaryUpdate = Date.now();
   }
 }
@@ -5031,7 +5053,6 @@ async function startBotServices() {
 
     startSummaryScheduler();
 
-    isBootComplete = true;
     // Calls the last shutdown cut off are finished now, once the rest is up.
     setTimeout(() => {
       finishInterruptedCalls().catch((e) => logger.warn(`Finishing interrupted calls failed: ${e.message}`));
@@ -5051,6 +5072,7 @@ process.on('unhandledRejection', (reason) => {
 
 // Handle process termination
 process.on('SIGINT', () => {
+  shuttingDown = true; // the map server is not restarted while stopping
   logger.info('Shutting down gracefully...');
   
   const shutdownPromises = [];

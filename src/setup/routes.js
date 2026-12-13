@@ -273,18 +273,6 @@ function mountSetup(app, deps = {}) {
     }
   });
 
-  // Some browsers send a single file under "file"; keep that working too.
-  app.post('/api/setup/upload-talkgroup', upload.single('file'), async (req, res) => {
-    try {
-      if (!req.file) return res.status(400).json({ ok: false, error: 'No file uploaded' });
-      const system = (req.body && req.body.system) || '';
-      const result = await importTalkgroupsFromBuffer(getDb(), req.file.buffer, system);
-      res.json({ ok: true, count: result.count, system: normalizeSystem(system) });
-    } catch (e) {
-      res.status(500).json({ ok: false, error: e.message });
-    }
-  });
-
   app.get('/api/setup/talkgroups', (req, res) => {
     const db = getDb();
     if (!db) return res.json({ talkgroups: [], total: 0 });
@@ -496,10 +484,6 @@ function mountSetup(app, deps = {}) {
       const needsAdmin = envFile.isSetupComplete() || String(merged.ENABLE_AUTH).toLowerCase() === 'true';
       const problem = needsAdmin && adminPasswordProblem(merged);
       if (problem) return res.status(400).json({ ok: false, error: problem });
-      // Auto-generate a session secret if missing.
-      if (!stored.SESSION_SECRET && !updates.SESSION_SECRET) {
-        updates.SESSION_SECRET = envFile.generateSecret();
-      }
       envFile.writeValues(updates);
       res.json({ ok: true });
     } catch (e) {

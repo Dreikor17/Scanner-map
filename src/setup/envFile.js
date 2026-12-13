@@ -2,7 +2,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 
 const ENV_PATH = path.join(process.cwd(), '.env');
 const EXAMPLE_PATH = path.join(process.cwd(), '.env.example');
@@ -109,11 +108,6 @@ function writeValues(updates) {
   return true;
 }
 
-/** Generate a strong random secret (hex). */
-function generateSecret(bytes = 32) {
-  return crypto.randomBytes(bytes).toString('hex');
-}
-
 /** Has initial setup been completed? */
 function isSetupComplete() {
   const v = readValues();
@@ -134,7 +128,6 @@ module.exports = {
   ENV_PATH,
   readValues,
   writeValues,
-  generateSecret,
   isSetupComplete,
   markSetupComplete,
 };

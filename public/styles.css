@@ -433,7 +433,7 @@ body, html {
 .modal {
     display: none;
     position: fixed;
-    z-index: 1001;
+    z-index: 1004; /* above the search list (1003), which covered every dialog */
     left: 0;
     top: 0;
     width: 100%;
@@ -1119,11 +1119,6 @@ body, html {
        z-index: 998; /* Below summary/sidebar, above map */
        max-width: calc(100% - 40px); /* Prevent overflow */
    }
-
-    /* Adjust notification position for taller control panel */
-    .notification {
-        bottom: 200px; /* Position above the taller control panel (180px + 20px buffer) */
-    }
 }
 
 /* Further adjustments for very small screens (if needed) */
@@ -1174,9 +1169,6 @@ body, html {
         bottom: auto; /* Let height control */
         height: calc(100vh - 50px - 190px); /* Adjust approx height */
         max-height: calc(100vh - 50px - 190px);
-     }
-     .notification {
-         bottom: 210px; /* Adjust further if needed */
      }
 }
 
@@ -1489,7 +1481,9 @@ input[type="time"] {
     }
 
     .notification {
-        /* Moved to main mobile block */
+        /* Above the bottom panel (its real height, see --panel-h). This block
+           comes after the main .notification rule, so it wins. */
+        bottom: calc(var(--panel-h, 180px) + 12px);
         right: 10px;
         left: 10px;
         text-align: center;
@@ -1889,6 +1883,12 @@ input[type="time"] {
     -webkit-animation-delay: 1.1s;
     animation-delay: 1.1s;
     opacity: 0; /* Start invisible */
+}
+
+/* A new call's ring: colour and speed are set on each ring (app.js, L.Icon.Pulse). */
+.leaflet-pulsing-icon.pulse-ring:after {
+    box-shadow: 0 0 6px 2px var(--pulse-color, red);
+    animation: pulsate var(--pulse-speed, 1s) ease-out infinite;
 }
 
 @-webkit-keyframes pulsate {
@@ -2670,13 +2670,41 @@ place-autocomplete-element::part(icon) {
 .live-feed-item.playing { background: rgba(0, 90, 0, 0.5); }
 .live-feed-item strong { flex: 0 0 auto; color: #00ccff; }
 .live-feed-time { flex: 0 0 auto; opacity: 0.8; }
-.live-feed-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.live-feed-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+/* A tapped line shows all its words (app.js); another tap folds it again. */
+.live-feed-item.expanded { white-space: normal; align-items: flex-start; }
+.live-feed-item.expanded .live-feed-text { overflow: visible; text-overflow: clip; }
+.incident-call-tag[title], .search-result-where[title] { cursor: help; }
 .live-feed-intro { margin: 0 0 10px; font-size: 13px; line-height: 1.4; opacity: 0.9; }
 
 @media screen and (max-width: 768px) {
     #live-feed-display { width: calc(100% - 16px); font-size: 12px; }
     .live-feed-head { flex-wrap: wrap; row-gap: 3px; }
     .live-feed-list { max-height: 104px; }
+    /* A little more room between lines, so each button's tap area (below)
+       stays clear of the next line's. */
+    .live-feed-item { padding: 4px 3px; }
+
+    /* Small buttons look the same but take taps a little past their edges. */
+    .live-feed-btn,
+    .incident-call-play,
+    .search-result-show,
+    .search-results-close,
+    #control-panel .controls-checkbox-group label { position: relative; }
+    .live-feed-btn::after,
+    .incident-call-play::after,
+    .search-result-show::after,
+    .search-results-close::after,
+    #sidebar-toggle-btn::after,
+    #control-panel .controls-checkbox-group label::after {
+        content: '';
+        position: absolute;
+        inset: -4px -3px;
+    }
+    /* Reach no further than half the gap to a neighbour: Show can sit just
+       above a Play button, and Mute sits above Track. */
+    #sidebar-toggle-btn::after { inset: -8px -4px; }
+    #control-panel .controls-checkbox-group label::after { inset: -2px -3px; }
 }
 /* --- END Live Feed bar --- */
 

@@ -5,6 +5,20 @@ let map, markerGroups;
 const markers = {};
 let allMarkers = {}; // Store all markers for filtering
 let timeRangeHours; // Time range from config
+// The custom range's start and end (ms), or null for "the last N hours".
+let customRange = null;
+let timeFilterValue = null; // the time menu's choice in force
+
+// An iPhone or iPad zooms the page into any box or menu with text under 16px,
+// and the map then takes the pinch that would zoom back out. maximum-scale
+// stops only that zoom: since iOS 10 a pinch still zooms the page. (Android
+// does not zoom into fields, and there maximum-scale would block the pinch.)
+(function stopIosFieldZoom() {
+    const ios = /iPad|iPhone|iPod/.test(navigator.userAgent)
+        || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const meta = document.querySelector('meta[name="viewport"]');
+    if (ios && meta && !/maximum-scale/.test(meta.content)) meta.content += ', maximum-scale=1';
+})();
 let currentMapMode = 'day'; // Possible values: 'day', 'night', 'satellite'
 let dayLayer, nightLayer, satelliteLayer; // Declare layers globally
 let socket; // Socket.IO
@@ -18,21 +32,26 @@ let audioContext = null; // Initialize explicitly as null
 let heatmapLayer; // Heatmap layer
 let heatmapIntensity; // Intensity for heatmap
 let toggleModeButton; // Button to toggle map modes
-let liveAudioStream = null;
-let isLiveStreamPlaying = false;
-let audioContainer = null;
 let currentSessionToken = null;
 let selectedCategory = null;
 let timestampUpdateInterval = null;
 let isNewCallAudioMuted = false;
-let isTrackingNewCalls = true; // Default to true so tracking is enabled by defaultlet additionalWavesurfers = {};
+let isTrackingNewCalls = true; // Default to true so tracking is enabled by default
 const talkgroupPageLimit = 30; // How many calls to fetch per page
 let currentTalkgroupOffset = 0;
 let isLoadingMoreTalkgroupCalls = false;
 let hasMoreTalkgroupCalls = true;
 let isSearchingForTargetCall = false; // NEW: State for target search
+let talkgroupModalRun = 0; // each opening of the history window; older answers are dropped
+let historyWaveObserver = null; // loads a row's waveform as it comes into view
+const historyAutoplayQueue = []; // new calls in the history window, played one after another
+const HISTORY_TARGET_MAX = 1000; // the farthest back the window opens at a call
+const HISTORY_POLL_MARGIN_S = 600; // each poll looks this far back from the newest call listed
+let historyAutoplayAfter = 0; // the history window plays new calls recorded after this (unix s)
+// Until the server says otherwise: accounts on, not the admin (a page that
+// guessed "no accounts" showed Edit Marker to visitors).
 let isAdminUser = false; // NEW: Track admin status
-let authEnabled = false; // NEW: Track if authentication is enabled
+let authEnabled = true; // NEW: Track if authentication is enabled
 
 // One marker per incident: the incident's first call owns the marker, and its
 // later calls are listed in that marker's popup.
@@ -232,19 +251,18 @@ L.Icon.Pulse = L.DivIcon.extend({
         color: 'red', // Default for existing alerts
         heartbeat: 1 // Default pulse speed (lower is faster) for existing alerts
     },
+    // One shared rule (styles.css, .pulse-ring) with the colour and speed set
+    // on each ring: every ring used to add a style element of its own, forever.
     initialize: function(options) {
         L.setOptions(this, options);
-        var uniqueClassName = 'lpi-' + (new Date()).getTime() + '-' + Math.round(Math.random() * 100000);
-        this.options.className = this.options.className + ' leaflet-pulsing-icon ' + uniqueClassName;
-        var style = document.createElement('style');
-        var css = '.' + uniqueClassName + ':after{box-shadow: 0 0 6px 2px ' + this.options.color + '; animation: pulsate ' + this.options.heartbeat + 's ease-out infinite;}';
-        if (style.styleSheet) {
-            style.styleSheet.cssText = css;
-        } else {
-            style.appendChild(document.createTextNode(css));
-        }
-        document.getElementsByTagName('head')[0].appendChild(style);
+        this.options.className = this.options.className + ' leaflet-pulsing-icon pulse-ring';
         L.DivIcon.prototype.initialize.call(this, options);
+    },
+    createIcon: function(oldIcon) {
+        var div = L.DivIcon.prototype.createIcon.call(this, oldIcon);
+        div.style.setProperty('--pulse-color', this.options.color);
+        div.style.setProperty('--pulse-speed', this.options.heartbeat + 's');
+        return div;
     }
 });
 
@@ -402,128 +420,140 @@ function removePulsingEffect(callId) {
     }
 }
 
+// Where a call is in newestCallIds, -1 if not. Ids come as numbers (calls)
+// and as text (object keys): compared as text, the two match.
+function newestIndex(callId) {
+    return newestCallIds.findIndex(id => String(id) === String(callId));
+}
+
 // Function to update which markers should have pulsing effects
 function updatePulsingMarkers() {
     console.log("Updating pulsing markers, newest call IDs:", newestCallIds);
     
     // Remove pulsing effect from all markers that are no longer in the newest list
     Object.keys(markers).forEach(callId => {
-        if (!newestCallIds.includes(callId) && markers[callId] && markers[callId].pulseMarker) {
+        if (newestIndex(callId) === -1 && markers[callId] && markers[callId].pulseMarker) {
             removePulsingEffect(callId);
         }
     });
     
     // Add pulsing effect to newest markers if they don't already have it
     newestCallIds.forEach(callId => {
-        if (markers[callId] && !markers[callId].pulseMarker && allMarkers[callId].visible) {
+        if (markers[callId] && !markers[callId].pulseMarker && allMarkers[callId] && allMarkers[callId].visible) {
             addPulsingEffectToMarker(callId);
-        }
-    });
-}
-
-// Function to update pulsing marker positions when their parent markers move
-function updatePulsingMarkerPositions() {
-    Object.keys(markers).forEach(callId => {
-        if (markers[callId] && markers[callId].pulseMarker) {
-            markers[callId].pulseMarker.setLatLng(markers[callId].getLatLng());
         }
     });
 }
 
 function setupTimeFilter() {
     const timeFilterSelect = document.getElementById('time-filter');
+    // The menu shows the range the map starts with.
+    if (timeFilterSelect.querySelector(`option[value="${timeRangeHours}"]`)) timeFilterSelect.value = String(timeRangeHours);
+    timeFilterValue = timeFilterSelect.value;
     timeFilterSelect.addEventListener('change', handleTimeFilterChange);
 }
 
 function handleTimeFilterChange(event) {
-    const selectedValue = event.target.value;
+    const select = event.target;
+    const selectedValue = select.value;
     if (selectedValue === 'custom') {
+        // The menu keeps showing the range in force until a new one is applied
+        // (and "Custom range" can be picked again to change it).
+        select.value = timeFilterValue;
         showCustomTimeModal();
-    } else {
-        timeRangeHours = parseInt(selectedValue, 10);
-        console.log(`Time range changed to ${timeRangeHours} hours`);
-        loadCalls(timeRangeHours);
+        return;
     }
+    if (selectedValue === 'custom-active') return;
+    customRange = null;
+    const shown = select.querySelector('option[value="custom-active"]');
+    if (shown) shown.remove();
+    timeFilterValue = selectedValue;
+    timeRangeHours = parseInt(selectedValue, 10);
+    console.log(`Time range changed to ${timeRangeHours} hours`);
+    loadCalls();
 }
 
 function showCustomTimeModal() {
     const modal = document.getElementById('custom-time-modal');
+    // Filled in with the range in force, in the map's time zone.
+    const start = zoneInputValues(timeWindowStart());
+    const end = zoneInputValues(customRange ? customRange.end : Date.now());
+    document.getElementById('custom-start-date').value = start.date;
+    document.getElementById('custom-start-time').value = start.time;
+    document.getElementById('custom-end-date').value = end.date;
+    document.getElementById('custom-end-time').value = end.time;
     modal.style.display = 'block';
 }
 
-function setupLiveStreamButton() {
-    const liveStreamButton = document.createElement('button');
-    liveStreamButton.id = 'live-stream-button';
-    liveStreamButton.textContent = appConfig.ui.liveStreamButtonText;
-    liveStreamButton.className = 'cyberpunk-button';
-    
-    // Insert the button after the toggle mode button
-    const toggleModeButton = document.getElementById('toggle-mode');
-    if (toggleModeButton && toggleModeButton.parentNode) {
-        toggleModeButton.parentNode.insertBefore(liveStreamButton, toggleModeButton.nextSibling);
-    }
-    
-    // We don't need the audio container anymore, but keeping it for compatibility
-    audioContainer = document.createElement('div');
-    audioContainer.id = 'audio-container';
-    audioContainer.style.display = 'none';
-    document.body.appendChild(audioContainer);
-    
-    liveStreamButton.addEventListener('click', toggleLiveStream);
+// --- The time range ---
+// The start of the range on the map (ms).
+function timeWindowStart() {
+    return customRange ? customRange.start : Date.now() - timeRangeHours * 60 * 60 * 1000;
 }
 
-// Initialize the category sidebar
-/* // REMOVE THIS FUNCTION ENTIRELY
-function initCategorySidebar() {
-  const categoryList = document.getElementById('category-list');
-  categoryList.innerHTML = '';
+// Is a call (Unix seconds) inside the range on the map?
+function inTimeWindow(timestamp) {
+    const ms = Number(timestamp) * 1000;
+    return ms >= timeWindowStart() && (!customRange || ms <= customRange.end);
+}
 
-  // Check if we're on mobile and adjust styling accordingly
-  if (isMobile()) {
-    document.getElementById('category-sidebar').style.maxHeight =
-      `${window.innerHeight - 350}px`;
-  }
+// The range, as the server takes it (/api/calls, /api/calls/search).
+function timeWindowParams() {
+    if (!customRange) return { hours: String(timeRangeHours) };
+    return { since: String(Math.floor(customRange.start / 1000)), until: String(Math.ceil(customRange.end / 1000)) };
+}
 
-  Object.keys(categoryCounts).forEach(category => {
-    const categoryItem = document.createElement('div');
-    categoryItem.className = 'category-item';
-    categoryItem.dataset.category = category;
-    categoryItem.innerHTML = `
-      <div class="category-name">${escapeText(category)}</div>
-      <div class="category-count">${categoryCounts[category]}</div>
-    `;
+// Year, month, day, hour, minute and second of a moment in the map's time zone.
+let zoneFormat = null;
+function zoneParts(ms) {
+    const zone = appConfig.map.timeZone;
+    if (!zoneFormat || zoneFormat.zone !== zone) {
+        zoneFormat = {
+            zone,
+            format: new Intl.DateTimeFormat('en-US', {
+                timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
+                hour: '2-digit', minute: '2-digit', second: '2-digit',
+            }),
+        };
+    }
+    const v = {};
+    zoneFormat.format.formatToParts(new Date(ms)).forEach(p => { if (p.type !== 'literal') v[p.type] = Number(p.value); });
+    if (v.hour === 24) v.hour = 0;
+    return v;
+}
 
-    categoryItem.addEventListener('click', () => {
-      toggleCategoryFilter(category);
+// The calendar day a moment falls on in the map's time zone, as a day count.
+function zoneDayNumber(ms) {
+    const v = zoneParts(ms);
+    return Math.round(Date.UTC(v.year, v.month - 1, v.day) / 86400000);
+}
+
+// A date and time as typed in the map's time zone ("2026-12-12", "08:30"), as a moment.
+function zoneWallTimeToMs(date, time) {
+    const asUtc = Date.parse(`${date}T${time}:00Z`);
+    if (isNaN(asUtc)) return NaN;
+    const offsetAt = ms => {
+        const v = zoneParts(ms);
+        return Date.UTC(v.year, v.month - 1, v.day, v.hour, v.minute, v.second) - Math.floor(ms / 1000) * 1000;
+    };
+    // Twice: the first guess can sit on the other side of a clock change.
+    const first = asUtc - offsetAt(asUtc);
+    return asUtc - offsetAt(first);
+}
+
+// A moment as the date and time boxes take it, in the map's time zone.
+function zoneInputValues(ms) {
+    const v = zoneParts(ms);
+    const two = n => String(n).padStart(2, '0');
+    return { date: `${v.year}-${two(v.month)}-${two(v.day)}`, time: `${two(v.hour)}:${two(v.minute)}` };
+}
+
+// "Dec 12, 8:30 AM"
+function shortZoneTime(ms) {
+    return new Date(ms).toLocaleString('en-US', {
+        timeZone: appConfig.map.timeZone, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
     });
-
-    categoryList.appendChild(categoryItem);
-  });
-
-  // Add "All" category
-  const allCategory = document.createElement('div');
-  allCategory.className = 'category-item active';
-  allCategory.dataset.category = 'ALL';
-  allCategory.innerHTML = `
-    <div class="category-name">ALL</div>
-    <div class="category-count">${Object.values(categoryCounts).reduce((a, b) => a + b, 0)}</div>
-  `;
-
-  allCategory.addEventListener('click', () => {
-    toggleCategoryFilter('ALL');
-  });
-
-  categoryList.prepend(allCategory);
-
-  // Add resize handler for mobile
-  window.addEventListener('resize', () => {
-    if (isMobile()) {
-      document.getElementById('category-sidebar').style.maxHeight =
-        `${window.innerHeight - 350}px`;
-    }
-  });
 }
-*/
 
 // Toggle category filter
 function toggleCategoryFilter(category) {
@@ -570,8 +600,9 @@ function updateCategoryCounts() {
     let totalVisible = 0;
 
     Object.values(allMarkers).forEach(data => {
-        // Count only if the marker is currently visible according to filters
-        if (data.visible) {
+        // Pins in the time range and the search; not the category picked, or
+        // every other category left the list (and ALL showed the picked one).
+        if (matchesTimeAndSearch(data)) {
             totalVisible++;
             const category = data.category || 'OTHER'; // Use 'OTHER' if undefined/null
             // Ensure we only count valid, known categories or 'OTHER'
@@ -694,65 +725,93 @@ function updatePopupTimestamps() {
 
 // Remove markers that no longer match the time filter
 function removeExpiredMarkers() {
-  const now = new Date();
-  const filterTime = new Date(now.getTime() - timeRangeHours * 60 * 60 * 1000);
+  // A custom range has a fixed start: nothing leaves it.
+  if (customRange) return;
+  // An hour after a call leaves the range, its pin is let go altogether (it
+  // stays that long so a new call of the same incident can bring it back).
+  const forgetBefore = timeWindowStart() - 60 * 60 * 1000;
+  let changed = false;
 
   Object.keys(allMarkers).forEach(callId => {
-    // Multiply Unix timestamp by 1000 for correct comparison
-    const callTime = new Date(allMarkers[callId].timestamp * 1000);
-    // Only act on markers that are currently visible
-    if (allMarkers[callId].visible && callTime < filterTime) {
-        // Remove from map
-        markerGroups.removeLayer(markers[callId]);
-        allMarkers[callId].visible = false;
-        // Remove pulsing if present
-        if (markers[callId].pulseMarker) {
-            map.removeLayer(markers[callId].pulseMarker);
-        }
+    const entry = allMarkers[callId];
+    const marker = markers[callId];
+    if (entry.visible && !inTimeWindow(entry.timestamp)) {
+        markerGroups.removeLayer(entry.marker);
+        entry.visible = false;
+        if (marker && marker.pulseMarker) map.removeLayer(marker.pulseMarker);
+        changed = true;
+    }
+    if (entry.timestamp * 1000 < forgetBefore && !(marker && marker.isPopupOpen())) {
+        forgetMarker(callId);
+        changed = true;
     }
   });
+  if (!changed) return;
 
+  // The heat map follows (it kept expired calls until the next new one).
+  if (document.getElementById('enable-heatmap').checked) updateHeatmap();
+  refreshLiveFeedPins();
   // Update category counts after potentially removing markers
   updateCategoryCounts();
 }
 
-
-function toggleLiveStream() {
-    // Open the rdio website in a new tab
-    window.open(appConfig.audio.liveStreamUrl, '_blank');
+// Lets go of a pin: off the map, its ring, its player and every index.
+function forgetMarker(callId) {
+    const marker = markers[callId];
+    const entry = allMarkers[callId];
+    if (marker && marker.pulseMarker) map.removeLayer(marker.pulseMarker);
+    if (entry) markerGroups.removeLayer(entry.marker);
+    if (wavesurfers[callId]) {
+        try { wavesurfers[callId].destroy(); } catch (_) { /* still loading */ }
+        delete wavesurfers[callId];
+    }
+    delete markers[callId];
+    delete allMarkers[callId];
+    const same = id => String(id) === String(callId);
+    Object.keys(incidentAnchors).forEach(key => { if (same(incidentAnchors[key])) delete incidentAnchors[key]; });
+    Object.keys(callAnchors).forEach(key => { if (same(callAnchors[key])) delete callAnchors[key]; });
+    const at = newestIndex(callId);
+    if (at > -1) newestCallIds.splice(at, 1);
 }
 
-// These functions are no longer used, but keeping empty stubs for compatibility
-// in case they're called from elsewhere in the code
-function createStreamIframe() {
-    // Function no longer needed
-}
 
-function stopStream() {
-    // Function no longer needed
-}
-
-function showStreamError() {
-    // Function no longer needed
-}
-
+// Shows the calls between the two times (typed in the map's time zone; the
+// range used to be read as UTC and only its length kept, counted back from now).
 function applyCustomTimeFilter() {
     const startDate = document.getElementById('custom-start-date').value;
     const startTime = document.getElementById('custom-start-time').value;
     const endDate = document.getElementById('custom-end-date').value;
     const endTime = document.getElementById('custom-end-time').value;
 
-    const start = new Date(`${startDate}T${startTime}:00Z`); // Ensure UTC
-    const end = new Date(`${endDate}T${endTime}:00Z`); // Ensure UTC
+    const start = zoneWallTimeToMs(startDate, startTime);
+    const end = zoneWallTimeToMs(endDate, endTime);
 
-    if (start && end && start < end) {
-        const diffHours = (end - start) / (1000 * 60 * 60);
-        timeRangeHours = diffHours;
-        applyFilters();
-        document.getElementById('custom-time-modal').style.display = 'none';
-    } else {
-        alert('Please enter valid start and end times.');
+    if (isNaN(start) || isNaN(end) || start >= end) {
+        showNotification('Enter a start and an end, the end after the start.', 'error');
+        return;
     }
+    if (end - start > 31 * 24 * 60 * 60 * 1000) {
+        showNotification('A range can be 31 days at most.', 'error');
+        return;
+    }
+    if (start > Date.now()) {
+        showNotification('The start is still to come.', 'error');
+        return;
+    }
+    customRange = { start, end };
+    // The menu shows the range ("Custom range" stays there to change it).
+    const select = document.getElementById('time-filter');
+    let shown = select.querySelector('option[value="custom-active"]');
+    if (!shown) {
+        shown = document.createElement('option');
+        shown.value = 'custom-active';
+        select.insertBefore(shown, select.querySelector('option[value="custom"]'));
+    }
+    shown.textContent = `${shortZoneTime(start)} to ${shortZoneTime(end)}`;
+    select.value = 'custom-active';
+    timeFilterValue = 'custom-active';
+    document.getElementById('custom-time-modal').style.display = 'none';
+    loadCalls();
 }
 
 // Initialize audio context
@@ -791,32 +850,6 @@ function initAudioContext() {
     }
 }
 
-// Attempt to play a silent buffer to unlock/resume the AudioContext
-function attemptAutoplay() {
-    // Create a silent audio context instead of using an Audio element
-    try {
-        const AudioContext = window.AudioContext || window.webkitAudioContext;
-        const context = new AudioContext();
-        const oscillator = context.createOscillator();
-        const gain = context.createGain();
-        
-        // Set gain to 0 to make it silent
-        gain.gain.value = 0;
-        
-        // Connect nodes
-        oscillator.connect(gain);
-        gain.connect(context.destination);
-        
-        // Start and stop quickly
-        oscillator.start(0);
-        oscillator.stop(0.001);
-        
-        console.log("Autoplay enabled via AudioContext");
-    } catch (error) {
-        console.warn("Autoplay setup failed:", error);
-    }
-}
-
 // On phones the map ends where the bottom panel starts, and the live feed box
 // sits just above it, at whatever height the panel wraps to (--panel-h).
 function trackControlPanelHeight() {
@@ -843,8 +876,7 @@ function initMap() {
         zoom: appConfig.map.defaultZoom,
         maxZoom: appConfig.map.maxZoom,
         minZoom: appConfig.map.minZoom,
-        zoomControl: !isMobile(),
-        tap: true
+        zoomControl: false // the one zoom control is added below (computers only)
     });
     trackControlPanelHeight();
     // Phones: "12 hours" rather than "Last 12 hours", so the choice fits its box.
@@ -943,14 +975,10 @@ function initMap() {
 
     map.addLayer(markerGroups);
 
-    if (isMobile()) {
-    L.control.zoom({ position: 'bottomright' }).addTo(map);
-} else {
-    L.control.zoom({ position: 'topright' }).addTo(map);
-}
+    // Phones zoom with two fingers; their zoom buttons were hidden anyway.
+    if (!isMobile()) L.control.zoom({ position: 'topright' }).addTo(map);
 
     setupEventListeners();
-    L.control.scale().addTo(map);
     // The calls are loaded once, by initializeApp.
 
     map.on('zoomend', function() {
@@ -970,13 +998,6 @@ function setupEventListeners() {
     }
 
     window.addEventListener('resize', handleWindowResize);
-
-    // Add event listener for "Get More Info" buttons using event delegation
-    document.addEventListener('click', function(event) {
-        if (event.target.classList.contains('get-more-info')) {
-            handleGetMoreInfo(event);
-        }
-    });
 }
 
 // Toggle Map Mode (Day, Night, Satellite)
@@ -1056,7 +1077,7 @@ let catchingUp = false;
 function catchUpCalls() {
     if (catchingUp) return;
     catchingUp = true;
-    fetch(`/api/calls?hours=${timeRangeHours}`)
+    fetch(`/api/calls?${new URLSearchParams(timeWindowParams())}`)
         .then(response => response.json())
         .then(calls => {
             if (!Array.isArray(calls)) return;
@@ -1099,6 +1120,8 @@ function catchUpCalls() {
 // Handle New Call Event
 function handleNewCall(call) {
     console.log('Received newCall event:', call);
+    // The map is being reloaded: the list on its way may not have this call.
+    if (callsArrivedWhileLoading) callsArrivedWhileLoading.push(call);
 
     if (markers[call.id] || callAnchors[call.id]) {
         console.log(`Call ID ${call.id} already exists. Skipping.`);
@@ -1115,11 +1138,7 @@ function handleNewCall(call) {
     if (isFollowUp(call)) return;
 
     if (isValidCall(call)) {
-        // Multiply Unix timestamp by 1000 for correct date comparison
-        const callTimestamp = new Date(call.timestamp * 1000);
-        const sinceTimestamp = new Date(Date.now() - timeRangeHours * 60 * 60 * 1000);
-
-        if (callTimestamp >= sinceTimestamp) {
+        if (inTimeWindow(call.timestamp)) {
             const added = addMarker(call, true);
             if (added) {
                 console.log('New marker added for call:', call.id);
@@ -1130,6 +1149,8 @@ function handleNewCall(call) {
                     if (!shown) {
                         markerGroups.removeLayer(marker);
                         allMarkers[call.id].visible = false;
+                        // addMarker put it on the heat map already.
+                        if (document.getElementById('enable-heatmap').checked) updateHeatmap();
                     }
 
                     // Show new call banner with talk group name and category
@@ -1241,9 +1262,7 @@ function addCallToIncident(anchorId, call) {
         // Playing by itself (it just came in): this stops it.
         if (autoSound && autoSound.callId === String(call.id)) { stopAutoSound({ resumeLiveFeed: true }); return; }
         if (!audio.paused) { audio.pause(); return; }
-        // One call at a time.
-        list.querySelectorAll('audio').forEach(other => { if (other !== audio) other.pause(); });
-        pauseMainCall(anchorId);
+        stopOtherCalls(audio); // one call at a time
         audio.play().catch(() => {});
     });
 
@@ -1326,11 +1345,49 @@ window.addEventListener('resize', () => {
 
 // True when a marker passes the time, search and category filters.
 function markerMatchesFilters(entry) {
-    const since = Date.now() - timeRangeHours * 60 * 60 * 1000;
+    return matchesTimeAndSearch(entry) && (!selectedCategory || entry.category === selectedCategory);
+}
+
+// The time and search filters only (the category list counts these).
+function matchesTimeAndSearch(entry) {
     const term = currentSearchTerm.toLowerCase();
-    return entry.timestamp * 1000 >= since
-        && (entry.transcription.includes(term) || (entry.category || '').toLowerCase().includes(term))
-        && (!selectedCategory || entry.category === selectedCategory);
+    return inTimeWindow(entry.timestamp)
+        && (entry.transcription.includes(term) || (entry.category || '').toLowerCase().includes(term)
+            || summaryMatchedPins.has(String(entry.id)));
+}
+
+// A new summary while a search is on: the pins it matches come and go, quietly
+// (the map does not move, as it does when the search itself changes).
+function refreshPinVisibility() {
+    refreshSummaryMatches();
+    let changed = false;
+    Object.values(allMarkers).forEach(entry => {
+        const show = markerMatchesFilters(entry);
+        if (show === entry.visible) return;
+        changed = true;
+        entry.visible = show;
+        if (show) markerGroups.addLayer(entry.marker);
+        else markerGroups.removeLayer(entry.marker);
+        const ring = markers[entry.id] && markers[entry.id].pulseMarker;
+        if (ring) {
+            if (show && newestIndex(entry.id) > -1) map.addLayer(ring);
+            else map.removeLayer(ring);
+        }
+    });
+    if (!changed) return;
+    updateCategoryCounts();
+    refreshLiveFeedPins();
+    if (document.getElementById('enable-heatmap').checked) updateHeatmap();
+}
+
+// The pins of the calls whose AI summary words match the search: the list
+// under the box finds those calls, so their pins stay on the map too.
+let summaryMatchedPins = new Set();
+function refreshSummaryMatches() {
+    summaryMatchedPins = new Set(summaryCallsMatching(currentSearchTerm.toLowerCase())
+        .map(h => callPinFor(Number(h.id)))
+        .filter(pinId => pinId != null)
+        .map(String));
 }
 
 // Stop the marker's own call (its waveform) so two calls never play at once.
@@ -1376,7 +1433,7 @@ function handleIncidentUpdate(anchorId, call) {
     showNewCallBanner(call.talk_group_name || 'Unknown Talk Group', call.category || entry.category || 'OTHER');
 
     // The incident moves to the front of the pulsing "newest" markers.
-    const at = newestCallIds.indexOf(anchorId);
+    const at = newestIndex(anchorId);
     if (at > -1) newestCallIds.splice(at, 1);
     newestCallIds.unshift(anchorId);
     if (newestCallIds.length > MAX_PULSING_MARKERS) removePulsingEffect(newestCallIds.pop());
@@ -1420,7 +1477,9 @@ function showNewCallBanner(talkGroup, category) {
   
   banner.classList.remove('hidden');
   
-  setTimeout(() => {
+  // Four seconds from the latest call (an earlier call's timer hid it early).
+  clearTimeout(banner.hideTimer);
+  banner.hideTimer = setTimeout(() => {
     banner.classList.add('hidden');
   }, 4000);
 }
@@ -1453,10 +1512,14 @@ function addMarker(call, isNew = false) {
         streetViewLink.innerHTML = 'Street View';
         // style.cssText is no longer needed here if using class
         
-        // Create correction link (admin only when auth enabled, always when auth disabled)
+        // Edit Marker: for the admin (or, with no admin password yet, for the
+        // local network; the server decides). Made for every pin and shown or
+        // hidden as that changes (updateExistingMarkersForAdminStatus).
         let correctionLink = null;
-        if (isAdminUser || !authEnabled) { // Show button for admin users OR when auth is disabled
+        {
             correctionLink = document.createElement('a');
+            correctionLink.style.display = isAdminUser ? '' : 'none';
+            marker.correctionLink = correctionLink;
             correctionLink.href = '#';
             correctionLink.className = authEnabled ? 'correction-link admin-only' : 'correction-link'; // Only add admin-only class when auth is enabled
             correctionLink.textContent = 'Edit Marker';
@@ -1535,7 +1598,9 @@ function addMarker(call, isNew = false) {
         // Rest of your function remains unchanged
         marker.autoCall = { id: call.id, talk_group_id: call.talk_group_id };
         if (isNew) {
+            // For 10 minutes (before, a pin tapped hours later still played by itself).
             marker.shouldPlayAudio = true;
+            marker.playOnOpenUntil = Date.now() + 10 * 60 * 1000;
             console.log(`Marker for callId ${call.id} flagged to play audio on popup open.`);
         }
         
@@ -1602,6 +1667,7 @@ function addMarker(call, isNew = false) {
         markerGroups.addLayer(marker);
         markers[call.id] = marker; // Corrected: use call.id
         allMarkers[call.id] = { 
+            id: call.id,
             marker: marker, 
             // What the search box looks in (lower case): the words, channel and address.
             transcription: [call.transcription, call.talk_group_name, call.address].filter(Boolean).join(' ').toLowerCase(),
@@ -1623,6 +1689,14 @@ function addMarker(call, isNew = false) {
         console.warn('Invalid call data:', call);
         return false;
     }
+}
+
+// The answer to a marker change, or an error when the server refused it (a
+// visitor, an expired login): the pin then stays as it was.
+async function changeAnswer(response) {
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    return data;
 }
 
 function showCorrectionModal(callId, marker) {
@@ -2068,7 +2142,7 @@ async function startAddressSearch(callId, originalMarker, modal) {
             lon: newLocation.lng
           })
         })
-        .then(res => res.json())
+        .then(changeAnswer)
         .then(() => {
           originalMarker.setLatLng(newLocation);
           markerGroups.addLayer(originalMarker);
@@ -2126,7 +2200,7 @@ function deleteMarker(callId, marker, modal) {
     fetch(`/api/markers/${callId}`, {
       method: 'DELETE'
     })
-    .then(response => response.json())
+    .then(changeAnswer)
     .then(data => {
       // Remove pulsing effect if exists
       if (markers[callId] && markers[callId].pulseMarker) {
@@ -2134,7 +2208,7 @@ function deleteMarker(callId, marker, modal) {
       }
 
       // Remove from newestCallIds array if present
-      const indexInNewest = newestCallIds.indexOf(callId);
+      const indexInNewest = newestIndex(callId);
       if (indexInNewest > -1) {
         newestCallIds.splice(indexInNewest, 1);
       }
@@ -2229,7 +2303,7 @@ function loadNewNewestMarker() {
     
     // Find the first marker that isn't already in newestCallIds
     for (const callId of allCallIds) {
-      if (!newestCallIds.includes(callId) && allMarkers[callId].visible) {
+      if (newestIndex(callId) === -1 && allMarkers[callId].visible) {
         newestCallIds.push(callId);
         // Add pulsing effect to this marker
         addPulsingEffectToMarker(callId);
@@ -2390,11 +2464,15 @@ function startMarkerRelocation(callId, originalMarker, modal) {
         lon: newLocation.lng 
       })
     })
-    .then(response => response.json())
+    .then(changeAnswer)
     .then(data => {
       // Update original marker position
       originalMarker.setLatLng(newLocation);
       markerGroups.addLayer(originalMarker);
+      // Its ring too, for a call that has just come in (as Enter Address does).
+      if (markers[callId]?.pulseMarker) {
+        markers[callId].pulseMarker.setLatLng(newLocation);
+      }
       
       // Clean up
       map.removeLayer(previewMarker);
@@ -2530,7 +2608,6 @@ function smoothFlyToNewMarker(marker, callback) {
     map.doubleClickZoom.disable();
     map.boxZoom.disable();
     map.keyboard.disable();
-    if (map.tap) map.tap.disable();
 
     let finished = false;
     let jumped = false; // the flight was cut short: its remaining steps do nothing
@@ -2548,7 +2625,6 @@ function smoothFlyToNewMarker(marker, callback) {
         map.doubleClickZoom.enable();
         map.boxZoom.enable();
         map.keyboard.enable();
-        if (map.tap) map.tap.enable();
     };
     // Finish the move at once, without the rest of the flight.
     function jump() {
@@ -2623,6 +2699,7 @@ function playAudioForMarker(marker) {
 function autoPlayMarker(marker, call) {
     if (!marker.shouldPlayAudio) return;
     marker.shouldPlayAudio = false;
+    if (Date.now() > (marker.playOnOpenUntil || 0)) return; // not new any more
     if (isNewCallAudioMuted) return;
     // A call on a Live Feed channel is played by the Live Feed.
     if (liveFeedSelectedTalkgroups.has(parseInt(call.talk_group_id, 10))) return;
@@ -2675,6 +2752,13 @@ function processNextAnimation() {
     console.log('[Track New Call] processNextAnimation dequeuing and starting animation.');
     isAnimating = true;
     const { marker, callback } = animationQueue.shift();
+    // Off the map since it was queued (a search, a category, a new time range),
+    // or Track New Calls was turned off: skip it.
+    if (!isTrackingNewCalls || !markerGroups.hasLayer(marker)) {
+        isAnimating = false;
+        processNextAnimation();
+        return;
+    }
     // Its popup is open already (a call joined it): no need to fly there.
     if (marker.isPopupOpen()) {
         callback();
@@ -2725,17 +2809,12 @@ function setupCallControls() {
         trackCheckbox.addEventListener('change', function() {
             isTrackingNewCalls = this.checked;
             console.log(`Tracking new calls: ${isTrackingNewCalls}`);
+            // Turned off: the calls waiting their turn are not flown to.
+            if (!isTrackingNewCalls) animationQueue.length = 0;
         });
     } else {
         console.error('Track new calls checkbox not found');
     }
-}
-
-function toggleNewCallAudioMute() {
-    isNewCallAudioMuted = !isNewCallAudioMuted;
-    const muteButton = document.getElementById('mute-new-calls');
-    muteButton.textContent = isNewCallAudioMuted ? 'Unmute New Calls' : 'Mute New Calls';
-    console.log(`New call audio muted: ${isNewCallAudioMuted}`);
 }
 
 function playNewCallSound() {
@@ -2772,51 +2851,6 @@ function playNewCallSound() {
     audio.play().catch(() => {}); // held until the page is tapped once
 }
 
-function playAudio(audioId) {
-    if (!isNewCallAudioMuted && wavesurfers[audioId]) {
-        wavesurfers[audioId].play();
-    } else {
-        console.log('New call audio is muted or WaveSurfer not initialized. Audio not played:', audioId);
-    }
-}
-
-function getAdditionalTranscriptions(callId, skip, container, button) {
-    fetch(`/api/additional-transcriptions/${callId}?skip=${skip}`)
-        .then(response => response.json())
-        .then(data => {
-            if (data.length === 0) {
-                button.style.display = 'none';
-                if (skip === 0) {
-                    container.innerHTML = '<p>No additional calls from this talk group.</p>';
-                }
-            } else {
-                const newContent = data.map(trans => `
-                    <div class="additional-transcription">
-                        <small>${formatTimestamp(trans.timestamp)}</small><br>
-                        <p>${transcriptionWithTones(trans, '')}</p>
-                        <div id="waveform-${trans.id}" class="waveform"></div>
-                        <div class="audio-controls">
-                            <button class="play-pause" data-call-id="${trans.id}" aria-label="Play audio for call ${trans.id}">Play</button>
-                            <input type="range" class="volume" min="0" max="1" step="0.1" value="1" data-call-id="${trans.id}" aria-label="Volume control for call ${trans.id}">
-                        </div>
-                    </div>
-                `).join('');
-                
-                container.innerHTML += newContent;
-                button.setAttribute('data-skip', skip + data.length);
-
-                // Initialize WaveSurfer for each new transcription
-                data.forEach(trans => {
-                    initWaveSurfer(trans.id, `/audio/${trans.id}`, additionalWavesurfers); // Corrected: Use trans.id and pass store
-                });
-            }
-        })
-        .catch(error => {
-            console.error('Error fetching additional transcriptions:', error);
-            container.innerHTML += '<p>Error fetching additional information.</p>';
-        });
-}
-
 function clearMarkers() {
     console.log(`[DEBUG] clearMarkers started`);
     console.log(`[DEBUG] Current markers count: ${Object.keys(markers).length}`);
@@ -2829,6 +2863,15 @@ function clearMarkers() {
         }
     });
     
+    // The calls waiting for Track New Calls point at these markers.
+    animationQueue.length = 0;
+
+    // Their players and decoded recordings go too.
+    Object.keys(wavesurfers).forEach(callId => {
+        try { wavesurfers[callId].destroy(); } catch (_) { /* still loading */ }
+        delete wavesurfers[callId];
+    });
+
     // Then clear all regular markers
     markerGroups.clearLayers();
     Object.keys(markers).forEach(key => delete markers[key]);
@@ -2848,14 +2891,32 @@ function clearMarkers() {
     console.log(`[DEBUG] allMarkers count after clear: ${Object.keys(allMarkers).length}`);
 }
 
-function loadCalls(hours) {
-    console.log(`[DEBUG] loadCalls started with hours: ${hours}`);
+// Calls announced while loadCalls waits for its list (null when not loading).
+let callsArrivedWhileLoading = null;
+let loadRun = 0;
+
+function loadCalls() {
+    const run = ++loadRun;
+    callsArrivedWhileLoading = [];
+    const range = timeWindowParams();
+    console.log('[DEBUG] loadCalls started:', range);
     console.log(`[DEBUG] Current allMarkers count before fetch: ${Object.keys(allMarkers).length}`);
     
-    fetch(`/api/calls?hours=${hours}`)
-        .then(response => response.json())
-        .then(calls => {
-            console.log(`[DEBUG] Received ${calls.length} calls from server`);
+    fetch(`/api/calls?${new URLSearchParams(range)}`)
+        .then(response => {
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return response.json();
+        })
+        .then(listed => {
+            if (run !== loadRun) return; // the range changed again: a newer list is on its way
+            // A call announced after the server made the list would be wiped below:
+            // it joins the list instead.
+            const listedIds = new Set(listed.map(call => String(call.id)));
+            const arrived = (callsArrivedWhileLoading || [])
+                .filter(call => !listedIds.has(String(call.id)) && inTimeWindow(call.timestamp));
+            callsArrivedWhileLoading = null;
+            const calls = listed.concat(arrived);
+            console.log(`[DEBUG] Received ${listed.length} calls from server (+${arrived.length} announced meanwhile)`);
             if (calls.length > 0) {
                 console.log(`[DEBUG] Oldest call received: ${calls[calls.length - 1].timestamp}`);
                 console.log(`[DEBUG] Newest call received: ${calls[0].timestamp}`);
@@ -2921,6 +2982,7 @@ function loadCalls(hours) {
             console.log(`[DEBUG] loadCalls completed successfully`);
         })
         .catch(error => {
+            if (run === loadRun) callsArrivedWhileLoading = null;
             console.error('[DEBUG] Error loading calls:', error);
         });
 }
@@ -2970,14 +3032,25 @@ function clockTime(timestamp) {
     });
 }
 
+// "04:50 PM" today, "Dec 11, 04:50 PM" on another day (a 2- or 7-day search
+// showed only the clock time).
+function dayAndClock(timestamp) {
+    const ms = Number(timestamp) * 1000;
+    if (zoneDayNumber(ms) === zoneDayNumber(Date.now())) return clockTime(timestamp);
+    const day = new Date(ms).toLocaleString('en-US', { timeZone: appConfig.map.timeZone, month: 'short', day: 'numeric' });
+    return `${day}, ${clockTime(timestamp)}`;
+}
+
 function formatTimestamp(timestamp) {
     // Multiply Unix timestamp by 1000
     const date = new Date(timestamp * 1000);
     const now = new Date();
-    const diffMs = now - date;
+    const diffMs = Math.max(0, now - date); // a recorder clock a little ahead: "0 minutes ago"
     const diffMins = Math.floor(diffMs / (1000 * 60));
     const diffHours = Math.floor(diffMs / (1000 * 60 * 60));
-    const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+    // Today and Yesterday are calendar days in the map's time zone (11 PM
+    // seen at 9 AM is Yesterday, not "Today, 10 hours ago").
+    const diffDays = zoneDayNumber(now.getTime()) - zoneDayNumber(date.getTime());
     // Format the simple timestamp in the configured time zone
     const options = { 
         timeZone: appConfig.map.timeZone,
@@ -2987,7 +3060,7 @@ function formatTimestamp(timestamp) {
     };
     const simpleTimestamp = date.toLocaleString('en-US', options);
     let relativeTime;
-    if (diffDays === 0) {
+    if (diffDays <= 0) {
         if (diffHours === 0) {
             relativeTime = `${diffMins} minute${diffMins !== 1 ? 's' : ''} ago`;
         } else {
@@ -3083,7 +3156,7 @@ function summaryCallsMatching(term) {
 }
 
 async function fetchCallSearch(term, ids) {
-    const params = new URLSearchParams({ hours: String(timeRangeHours) });
+    const params = new URLSearchParams(timeWindowParams());
     if (term) params.set('q', term);
     if (ids.length) params.set('ids', ids.join(','));
     const response = await fetch(`/api/calls/search?${params}`);
@@ -3120,6 +3193,12 @@ async function runCallSearch() {
     });
 }
 
+// "in the last 12 hours" / "from Dec 12, 8:00 AM to Dec 12, 2:00 PM"
+function rangePhrase() {
+    if (customRange) return `from ${shortZoneTime(customRange.start)} to ${shortZoneTime(customRange.end)}`;
+    return `in the last ${rangeWords()}`;
+}
+
 function rangeWords() {
     const h = timeRangeHours;
     if (h < 1) return `${Math.round(h * 60)} minutes`;
@@ -3129,10 +3208,11 @@ function rangeWords() {
 
 function searchTitle(term, data) {
     const calls = data.calls;
-    if (!calls.length) return `No calls mention "${term}" in the last ${rangeWords()}.`;
+    if (!calls.length) return `No calls mention "${term}" ${rangePhrase()}.`;
     const onMap = calls.filter(call => callPinFor(call.id) != null).length;
     const count = `${calls.length}${data.more ? '+' : ''} call${calls.length === 1 && !data.more ? '' : 's'}`;
-    return `"${term}", last ${rangeWords()}: ${count}, ${onMap} on the map`;
+    const range = customRange ? `${shortZoneTime(customRange.start)} to ${shortZoneTime(customRange.end)}` : `last ${rangeWords()}`;
+    return `"${term}", ${range}: ${count}, ${onMap} on the map`;
 }
 
 // The pin a call is on: its own, or the incident pin it joined.
@@ -3173,7 +3253,7 @@ function renderSearchPanel({ term, title, calls, more, summaryText }) {
             ? `<span class="search-result-where" title="This call has no place on the map: no address in it, or one that could not be found.">no pin</span>`
             : visible
                 ? `<button type="button" class="search-result-show">Show</button>`
-                : `<span class="search-result-where" title="On the map, but the category filter hides it.">filtered</span>`;
+                : `<span class="search-result-where" title="On the map, but the category picked in the list hides it.">filtered</span>`;
         const summary = summaryText.get(Number(call.id));
         const badge = pageTonesBadge(call);
         const text = call.transcription ? escapeText(call.transcription) : '';
@@ -3183,7 +3263,7 @@ function renderSearchPanel({ term, title, calls, more, summaryText }) {
             <div class="search-result-head">
                 <b>${escapeText(call.talk_group_name || 'Unknown Talk Group')}</b>
                 ${where}
-                <small title="${escapeText(formatTimestamp(call.timestamp))}">${clockTime(call.timestamp)}</small>
+                <small title="${escapeText(formatTimestamp(call.timestamp))}">${dayAndClock(call.timestamp)}</small>
             </div>
             ${summary ? `<div class="search-result-summary">Summary: ${escapeText(summary)}</div>` : ''}
             <div class="search-result-body">
@@ -3197,15 +3277,11 @@ function renderSearchPanel({ term, title, calls, more, summaryText }) {
             audio.volume = Math.min(1, Math.max(0, globalVolumeLevel));
             play.textContent = 'Pause';
         });
-        audio.addEventListener('pause', () => { play.textContent = 'Play'; });
-        audio.addEventListener('ended', () => { play.textContent = 'Play'; });
+        audio.addEventListener('pause', () => { play.textContent = 'Play'; callStopped(); });
+        audio.addEventListener('ended', () => { play.textContent = 'Play'; callStopped(); });
         play.addEventListener('click', () => {
             if (!audio.paused) { audio.pause(); return; }
-            // One call at a time.
-            document.querySelectorAll('#search-results audio, .incident-call audio').forEach(other => {
-                if (other !== audio) other.pause();
-            });
-            Object.keys(wavesurfers).forEach(pauseMainCall);
+            stopOtherCalls(audio); // one call at a time
             audio.play().catch(() => {});
         });
         const show = item.querySelector('.search-result-show');
@@ -3257,7 +3333,8 @@ function placeSearchPanel() {
 
 function showCallOnMap(pinId) {
     const marker = markers[pinId];
-    if (!marker) return;
+    // A pin a filter hides is not in the cluster group (zoomToShowLayer would fail).
+    if (!marker || !markerGroups.hasLayer(marker)) return;
     hideSearchPanel(); // on a phone the list covers the map
     if (typeof markerGroups.zoomToShowLayer === 'function') {
         markerGroups.zoomToShowLayer(marker, () => marker.openPopup());
@@ -3297,10 +3374,8 @@ function applyFilters() {
     let visibleMarkers = 0;
     let lastVisibleMarker = null;
 
-    const now = new Date();
-    const filterTime = new Date(now.getTime() - timeRangeHours * 60 * 60 * 1000);
-
-    console.log(`Filtering calls since: ${filterTime.toISOString()}`);
+    refreshSummaryMatches();
+    console.log(`Filtering calls since: ${new Date(timeWindowStart()).toISOString()}`);
     console.log(`Total markers before filtering: ${Object.keys(allMarkers).length}`);
 
     // Process each marker
@@ -3315,7 +3390,7 @@ function applyFilters() {
             lastVisibleMarker = marker;
             
             // If this is a newest call with pulsing effect, make sure it's visible
-            if (markers[callId] && markers[callId].pulseMarker && newestCallIds.includes(callId)) {
+            if (markers[callId] && markers[callId].pulseMarker && newestIndex(callId) > -1) {
                 if (!map.hasLayer(markers[callId].pulseMarker)) {
                     map.addLayer(markers[callId].pulseMarker);
                 }
@@ -3336,6 +3411,7 @@ function applyFilters() {
     // Update category counts and sidebar *after* visibility is set
     updateCategoryCounts();
     scheduleCallSearch(); // the list under the search box follows the same filters
+    refreshLiveFeedPins(); // Show only for pins on the map
 
     // Update heatmap if active
     if (document.getElementById('enable-heatmap').checked) {
@@ -3357,12 +3433,6 @@ function applyFilters() {
     }
 }
 
-
-function isMarkerWithinTimeRange(timestamp) {
-    const callTimestamp = new Date(timestamp);
-    const sinceTimestamp = new Date(Date.now() - timeRangeHours * 60 * 60 * 1000);
-    return callTimestamp >= sinceTimestamp;
-}
 
 function getCallIdFromMarker(marker) {
     for (const [callId, data] of Object.entries(allMarkers)) {
@@ -3410,17 +3480,6 @@ function setupHeatmapControls() {
         console.log("[HEATMAP] Heatmap controls initialized correctly");
     } else {
         console.error('[HEATMAP] Heatmap control elements not found');
-    }
-}
-
-// Fixed handleIntensityChange to ONLY affect heatmap, not volume
-function handleIntensityChange(event) {
-    // ONLY handle heatmap intensity here, NOT volume
-    heatmapIntensity = parseInt(event.target.value, 10);
-    console.log(`[HEATMAP] Intensity handler called with value: ${heatmapIntensity}`);
-    
-    if (document.getElementById('enable-heatmap').checked) {
-        updateHeatmap();
     }
 }
 
@@ -3606,14 +3665,7 @@ function initWaveSurfer(callId, audioUrl, wavesurferStore, onReadyCallback, cont
                 // Playing by itself (it just came in): this stops it.
                 if (autoSound && autoSound.callId === String(callId)) { stopAutoSound({ resumeLiveFeed: true, keepPlace: true }); return; }
                 if (ws.isPlaying()) { ws.pause(); return; }
-                stopAutoSound();
-                // One call at a time.
-                Object.keys(wavesurferStore).forEach(wsCallId => {
-                    if (wsCallId !== String(callId) && wavesurferStore[wsCallId] && wavesurferStore[wsCallId].isPlaying()) {
-                        wavesurferStore[wsCallId].pause();
-                    }
-                });
-                document.querySelectorAll('.incident-call audio, #search-results audio').forEach(other => other.pause());
+                stopOtherCalls(ws); // one call at a time
                 // The button changes when the sound really starts (the 'play' event below).
                 const started = ws.play();
                 if (started && typeof started.catch === 'function') {
@@ -3680,6 +3732,7 @@ function playWaveSurferAudio(callId, wavesurferStore, marker = null) {
     const inModal = wavesurferStore === talkgroupModalWavesurfers;
     playCallByItself(callId, {
         marker,
+        inHistory: inModal,
         findButton: () => document.querySelector(inModal
             ? `#talkgroup-modal .play-pause[data-call-id="${callId}"]`
             : `.leaflet-popup .play-pause[data-call-id="${callId}"]`),
@@ -3735,19 +3788,18 @@ function unlockAutoPlayer() {
     }
 }
 
-function playCallByItself(callId, { marker = null, findButton = () => null, wavesurfer = () => null } = {}) {
+// inHistory: started in the history window (it stops when that closes).
+function playCallByItself(callId, { marker = null, findButton = () => null, wavesurfer = () => null, inHistory = false } = {}) {
     stopAutoSound();
     const audio = autoPlayer();
-    const sound = { callId: String(callId), audio, marker, findButton, wavesurfer, started: false, cleanup: () => {} };
+    const sound = { callId: String(callId), audio, marker, findButton, wavesurfer, inHistory, started: false, cleanup: () => {} };
     autoSound = sound;
     const mine = () => autoSound === sound;
     const onPlaying = () => {
         if (!mine()) return;
         if (!sound.started) {
             sound.started = true;
-            // One call at a time: a Live Feed call cut off here plays again afterwards.
-            if (liveFeedPlaying && liveFeedPlaying.call) liveFeedQueue.unshift(liveFeedPlaying.call);
-            stopLiveFeedSound();
+            stopOtherCalls(audio); // one call at a time
         }
         const button = findButton();
         if (button) button.textContent = 'Pause';
@@ -3808,18 +3860,46 @@ function stopAutoSound({ resumeLiveFeed = false, keepPlace = false } = {}) {
     callStopped();
 }
 
-// Is a call playing (or about to)? Track New Calls waits for it to end.
-function isCallPlaying() {
-    if (autoSound) return true;
+// --- One call at a time ---
+// A call someone started: a popup's or the history window's waveform, a call
+// listed in a popup, a search result.
+function manualCallPlaying() {
     const stores = [wavesurfers, talkgroupModalWavesurfers];
     if (stores.some(store => Object.values(store).some(ws => ws && typeof ws.isPlaying === 'function' && ws.isPlaying()))) return true;
-    return Array.from(document.querySelectorAll('.incident-call audio')).some(audio => !audio.paused && !audio.ended);
+    return Array.from(document.querySelectorAll('.incident-call audio, #search-results audio')).some(audio => !audio.paused && !audio.ended);
 }
 
-// A call stopped or ended: Track New Calls goes on to the next one waiting.
+// Every play path calls this as its call starts: all other calls stop. keep:
+// the player that is starting. A Live Feed call cut off this way plays again
+// afterwards (the Live Feed waits while another call plays).
+function stopOtherCalls(keep = null) {
+    if (autoSound && autoSound.audio !== keep) stopAutoSound();
+    [wavesurfers, talkgroupModalWavesurfers].forEach(store => Object.values(store).forEach(ws => {
+        if (ws && ws !== keep && typeof ws.isPlaying === 'function' && ws.isPlaying()) ws.pause();
+    }));
+    document.querySelectorAll('.incident-call audio, #search-results audio').forEach(audio => {
+        if (audio !== keep && !audio.paused) audio.pause();
+    });
+    if (liveFeedPlaying) {
+        if (liveFeedPlaying.call) liveFeedQueue.unshift(liveFeedPlaying.call);
+        stopLiveFeedSound();
+    }
+}
+
+// Is a call playing (or about to)? Track New Calls waits for it to end. (The
+// Live Feed is not counted: a tracked call goes first and the Live Feed call
+// it cut off plays again afterwards.)
+function isCallPlaying() {
+    return !!autoSound || manualCallPlaying();
+}
+
+// A call stopped or ended: Track New Calls goes on to the next one waiting,
+// and the Live Feed with the calls it held.
 function callStopped() {
     setTimeout(() => {
         if (!isAnimating && animationQueue.length && !isCallPlaying()) processNextAnimation();
+        if (!liveFeedPlaying && liveFeedQueue.length) playNextLiveFeedCall();
+        if (historyAutoplayQueue.length) playNextHistoryCall();
     }, 400);
 }
 
@@ -3874,6 +3954,13 @@ function closeTalkgroupModal() {
 
     isTalkgroupModalOpen = false;
     currentOpenTalkgroupId = null;
+    talkgroupModalRun++; // answers still on their way are dropped
+    historyAutoplayQueue.length = 0;
+    if (historyWaveObserver) { historyWaveObserver.disconnect(); historyWaveObserver = null; }
+
+    // A call the window played by itself stops with it (it kept playing with
+    // no control left on screen).
+    if (autoSound && autoSound.inHistory) stopAutoSound({ resumeLiveFeed: true });
 
     // Destroy all wavesurfers associated with this modal instance
     Object.keys(talkgroupModalWavesurfers).forEach(callId => {
@@ -3900,6 +3987,8 @@ function closeTalkgroupModal() {
         clearInterval(talkgroupPollingInterval);
         talkgroupPollingInterval = null;
     }
+    // A call playing in the window ended with it: whatever waited goes on.
+    callStopped();
 }
 
 // NEW: Function to create a list item for the talkgroup modal
@@ -3907,6 +3996,7 @@ function createTalkgroupListItem(call) {
     const listItem = document.createElement('div');
     listItem.className = 'talkgroup-list-item';
     listItem.dataset.callId = call.id;
+    listItem.dataset.ts = Number(call.timestamp) || 0;
 
     listItem.innerHTML = `
         <span class="talkgroup-item-timestamp">${formatTimestamp(call.timestamp)}</span>
@@ -3922,16 +4012,69 @@ function createTalkgroupListItem(call) {
         </div>
     `;
 
-    // Initialize WaveSurfer if audio exists (check based on ID)
-    if (call.id) { // Corrected: Check for call.id
-        // Use setTimeout to ensure the element is in the DOM before WaveSurfer tries to attach
-        setTimeout(() => {
-            // Use call.id for audio URL
-            initWaveSurfer(call.id, `/audio/${call.id}`, talkgroupModalWavesurfers, null, `tg-waveform-${call.id}`);
-        }, 0);
+    // The waveform loads when the row comes into view (every row of a long
+    // list used to download and decode its recording at once).
+    if (call.id) {
+        const button = listItem.querySelector('.play-pause');
+        // Play before the waveform is there: it loads, then plays. (The
+        // waveform's own button replaces this one once it exists.)
+        if (button) button.addEventListener('click', () => initHistoryWave(call.id, () => {
+            const ws = talkgroupModalWavesurfers[call.id];
+            if (!ws || !isTalkgroupModalOpen) return;
+            stopOtherCalls(ws);
+            const started = ws.play();
+            if (started && typeof started.catch === 'function') started.catch(() => {});
+        }));
+        setTimeout(() => watchHistoryRow(listItem), 0); // once it is in the list
     }
 
     return listItem;
+}
+
+function watchHistoryRow(item) {
+    if (!isTalkgroupModalOpen || !item.isConnected) return;
+    if (!('IntersectionObserver' in window)) {
+        initHistoryWave(item.dataset.callId);
+        return;
+    }
+    if (!historyWaveObserver) {
+        historyWaveObserver = new IntersectionObserver(entries => {
+            entries.forEach(entry => {
+                if (!entry.isIntersecting) return;
+                historyWaveObserver.unobserve(entry.target);
+                initHistoryWave(entry.target.dataset.callId);
+            });
+        }, { root: document.getElementById('talkgroup-list'), rootMargin: '300px 0px' });
+    }
+    historyWaveObserver.observe(item);
+}
+
+// A history row's waveform (once). onReady: when its recording is loaded.
+function initHistoryWave(callId, onReady = null) {
+    if (!isTalkgroupModalOpen || talkgroupModalWavesurfers[callId]) return;
+    if (!document.getElementById(`tg-waveform-${callId}`)) return;
+    initWaveSurfer(callId, `/audio/${callId}`, talkgroupModalWavesurfers, onReady, `tg-waveform-${callId}`);
+}
+
+// The next new call the history window plays by itself, when nothing else plays.
+function playNextHistoryCall() {
+    if (!isTalkgroupModalOpen || !talkgroupModalAutoplay) {
+        historyAutoplayQueue.length = 0;
+        return;
+    }
+    if (isCallPlaying()) return; // callStopped comes back here
+    while (historyAutoplayQueue.length) {
+        const callId = historyAutoplayQueue.shift();
+        if (document.querySelector(`#talkgroup-list .talkgroup-list-item[data-call-id="${callId}"]`)) {
+            playWaveSurferAudio(callId, talkgroupModalWavesurfers);
+            return;
+        }
+    }
+}
+
+// The history list's rows (not its loading and end notes).
+function historyRows(listElement) {
+    return listElement.querySelectorAll('.talkgroup-list-item');
 }
 
 // NEW: Function to show the talkgroup modal
@@ -3950,6 +4093,15 @@ function showTalkgroupModal(talkgroupId, talkgroupName, targetCallId = null) {
 
     // --- Reset state and content ---
     listElement.innerHTML = '<div class="loading-placeholder">Loading history...</div>';
+    const wasOpen = isTalkgroupModalOpen;
+    const run = ++talkgroupModalRun;
+    const current = () => run === talkgroupModalRun && isTalkgroupModalOpen;
+    historyAutoplayQueue.length = 0;
+    // New calls play by themselves: those recorded after the newest one listed,
+    // and not older than 5 minutes before the window opened (a recorder sending
+    // its backlog late is history, not news).
+    historyAutoplayAfter = Math.floor(Date.now() / 1000) - 300;
+    if (historyWaveObserver) { historyWaveObserver.disconnect(); historyWaveObserver = null; }
     isTalkgroupModalOpen = true;
     currentOpenTalkgroupId = talkgroupId;
     // Reset pagination state
@@ -3971,105 +4123,76 @@ function showTalkgroupModal(talkgroupId, talkgroupName, targetCallId = null) {
     // --- Fetch initial page or start target search --- 
     listElement.innerHTML = '<div class="loading-placeholder">Loading history...</div>';
 
-    // Define the recursive fetcher for finding the target
-    async function fetchPageAndFindTarget(offset) {
-        if (!isTalkgroupModalOpen || !isSearchingForTargetCall) {
-            // Modal closed or search aborted/completed
-            isLoadingMoreTalkgroupCalls = false;
-            return;
-        }
-
+    // Opened at a call: where it sits in the history, then everything down to it
+    // in one request (it used to page until found, a player per row), up to
+    // HISTORY_TARGET_MAX back.
+    async function loadDownToTarget() {
         isLoadingMoreTalkgroupCalls = true;
-        if (offset === 0) { // Only show "Searching..." on the very first call of this recursive function
-            listElement.innerHTML = '<div class="loading-placeholder">Searching for specific call...</div>';
-        }
-        
-        const loadingIndicatorWhileSearching = document.createElement('div');
-        if (offset > 0) { // Add a small indicator for subsequent fetches during search
-            loadingIndicatorWhileSearching.className = 'loading-placeholder subtle-loader';
-            loadingIndicatorWhileSearching.textContent = 'Loading more to find call...';
-            listElement.appendChild(loadingIndicatorWhileSearching);
-        }
-
+        listElement.innerHTML = '<div class="loading-placeholder">Searching for specific call...</div>';
         try {
-            const response = await fetch(`/api/talkgroup/${talkgroupId}/calls?limit=${talkgroupPageLimit}&offset=${offset}`);
-            const calls = await response.json();
-
-            if (offset === 0 && listElement.querySelector('.loading-placeholder')) {
-                listElement.innerHTML = ''; // Clear "Searching..." or initial "Loading..." placeholder
+            const where = await fetch(`/api/talkgroup/${talkgroupId}/calls?offsetOf=${Number(targetCallId)}`)
+                .then(response => { if (!response.ok) throw new Error(`HTTP ${response.status}`); return response.json(); });
+            if (!current()) return;
+            const offset = where && Number.isInteger(where.offset) ? where.offset : null;
+            const reachable = offset != null && offset < HISTORY_TARGET_MAX;
+            const limit = reachable ? Math.max(talkgroupPageLimit, offset + 15) : talkgroupPageLimit;
+            const calls = await fetch(`/api/talkgroup/${talkgroupId}/calls?limit=${limit}&offset=0`)
+                .then(response => { if (!response.ok) throw new Error(`HTTP ${response.status}`); return response.json(); });
+            if (!current()) return;
+            listElement.innerHTML = '';
+            (calls || []).forEach(call => listElement.appendChild(createTalkgroupListItem(call)));
+            currentTalkgroupOffset = (calls || []).length;
+            if ((calls || []).length) historyAutoplayAfter = Math.max(historyAutoplayAfter, Number(calls[0].timestamp) || 0);
+            hasMoreTalkgroupCalls = (calls || []).length === limit;
+            // The list keeps its old scroll position while closed: start at the top.
+            listElement.scrollTop = 0;
+            const targetElement = listElement.querySelector(`.talkgroup-list-item[data-call-id="${targetCallId}"]`);
+            if (targetElement) {
+                // A jump, not a smooth scroll: each row a smooth scroll passed would
+                // load its recording, and passing the bottom would fetch another page.
+                targetElement.scrollIntoView({ block: 'center' });
+                targetElement.classList.add('scrolled-to-highlight');
+                setTimeout(() => targetElement.classList.remove('scrolled-to-highlight'), 2500);
+            } else {
+                const note = document.createElement('div');
+                note.className = 'loading-placeholder';
+                note.textContent = offset == null
+                    ? 'That call is not in this channel\'s history.'
+                    : 'That call is too far back to show here. The newest calls are listed.';
+                listElement.prepend(note);
+                if (!(calls || []).length) note.textContent = 'No calls found for this talkgroup.';
             }
-            if (loadingIndicatorWhileSearching.parentNode) {
-                loadingIndicatorWhileSearching.remove();
-            }
-
-            if (calls && calls.length > 0) {
-                calls.forEach(call => {
-                    const listItem = createTalkgroupListItem(call);
-                    listElement.appendChild(listItem);
-                });
-                currentTalkgroupOffset += calls.length;
-                hasMoreTalkgroupCalls = calls.length === talkgroupPageLimit;
-
-                const targetElement = listElement.querySelector(`.talkgroup-list-item[data-call-id="${targetCallId}"]`);
-                if (targetElement) {
-                    targetElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    targetElement.classList.add('scrolled-to-highlight');
-                    setTimeout(() => targetElement.classList.remove('scrolled-to-highlight'), 2500);
-                    console.log(`[TalkgroupModal] Target call ID ${targetCallId} found and scrolled to.`);
-                    isSearchingForTargetCall = false; // Target found, stop special search mode
-                    isLoadingMoreTalkgroupCalls = false;
-                    return; // Exit recursive search
-                }
-            }
-
-            if (hasMoreTalkgroupCalls && isSearchingForTargetCall) {
-                // Target not found yet, and more calls exist, and we are still in search mode
-                fetchPageAndFindTarget(currentTalkgroupOffset); // Recursively fetch next page
-            } else if (!hasMoreTalkgroupCalls && isSearchingForTargetCall) {
-                // No more calls, and target not found
-                console.log(`[TalkgroupModal] Target call ID ${targetCallId} not found in the entire history.`);
-                // Optionally, add a message to the listElement
-                const notFoundMsg = document.createElement('div');
-                notFoundMsg.className = 'loading-placeholder';
-                notFoundMsg.textContent = 'Target call not found in history.';
-                listElement.appendChild(notFoundMsg);
+        } catch (error) {
+            if (!current()) return;
+            console.error('Error loading the history down to the call:', error);
+            listElement.innerHTML = '<div class="loading-placeholder error">Error searching for call.</div>';
+            hasMoreTalkgroupCalls = false;
+        } finally {
+            if (current()) {
                 isSearchingForTargetCall = false;
                 isLoadingMoreTalkgroupCalls = false;
-            } else {
-                 // This case means: either target was found (handled above), or no target search was active.
-                 // Or, no more calls and search was not active.
-                 isLoadingMoreTalkgroupCalls = false;
             }
-
-        } catch (error) {
-            console.error('Error fetching talkgroup page during target search:', error);
-            if (loadingIndicatorWhileSearching.parentNode) loadingIndicatorWhileSearching.remove();
-            const errorMsg = document.createElement('div');
-            errorMsg.className = 'loading-placeholder error';
-            errorMsg.textContent = 'Error searching for call.';
-            if(listElement.innerHTML.includes('Searching for specific call')) listElement.innerHTML = ''; // Clear search message
-            listElement.appendChild(errorMsg);
-            isSearchingForTargetCall = false;
-            isLoadingMoreTalkgroupCalls = false;
-            hasMoreTalkgroupCalls = false; // Stop trying on error
         }
     }
 
     if (targetCallId) {
-        fetchPageAndFindTarget(0); // Start the search for the target call
+        loadDownToTarget();
     } else {
         // No targetCallId, just load the first page normally
         isLoadingMoreTalkgroupCalls = true;
         fetch(`/api/talkgroup/${talkgroupId}/calls?limit=${talkgroupPageLimit}&offset=0`)
-            .then(response => response.json())
+            .then(response => { if (!response.ok) throw new Error(`HTTP ${response.status}`); return response.json(); })
             .then(calls => {
+                if (!current()) return;
                 listElement.innerHTML = ''; // Clear loading placeholder
+                listElement.scrollTop = 0; // it keeps its old position while closed
                 if (calls && calls.length > 0) {
                     calls.forEach(call => {
                         const listItem = createTalkgroupListItem(call);
                         listElement.appendChild(listItem);
                     });
                     currentTalkgroupOffset = calls.length;
+                    historyAutoplayAfter = Math.max(historyAutoplayAfter, Number(calls[0].timestamp) || 0);
                     hasMoreTalkgroupCalls = calls.length === talkgroupPageLimit;
                 } else {
                     listElement.innerHTML = '<div class="loading-placeholder">No calls found for this talkgroup.</div>';
@@ -4077,16 +4200,16 @@ function showTalkgroupModal(talkgroupId, talkgroupName, targetCallId = null) {
                 }
             })
             .catch(error => {
+                if (!current()) return;
                 console.error('Error fetching initial talkgroup history:', error);
                 listElement.innerHTML = '<div class="loading-placeholder error">Error loading call history.</div>';
                 hasMoreTalkgroupCalls = false;
             })
             .finally(() => {
-                isLoadingMoreTalkgroupCalls = false;
+                if (current()) isLoadingMoreTalkgroupCalls = false;
             });
     }
 
-    // --- Add Scroll Listener --- 
     // Remove previous listener first (safety check)
     listElement.removeEventListener('scroll', handleTalkgroupScroll);
     listElement.addEventListener('scroll', handleTalkgroupScroll);
@@ -4095,8 +4218,9 @@ function showTalkgroupModal(talkgroupId, talkgroupName, targetCallId = null) {
     modal.style.display = 'block';
 
     // --- Auto-mute main new calls --- 
+    // (Opened again while open: the state from before the first opening stays.)
     const mainMuteCheckbox = document.getElementById('mute-new-calls');
-    if (mainMuteCheckbox) {
+    if (mainMuteCheckbox && !wasOpen) {
         originalMuteStateBeforeModal = mainMuteCheckbox.checked; // Store original state
         if (!originalMuteStateBeforeModal) { // Only check it if it wasn't already checked
             mainMuteCheckbox.checked = true;
@@ -4127,7 +4251,7 @@ function showTalkgroupModal(talkgroupId, talkgroupName, targetCallId = null) {
     }
 
     // Start polling for new calls for this talkgroup
-    startTalkgroupPolling(talkgroupId);
+    startTalkgroupPolling(talkgroupId, run);
 }
 
 // NEW: Handler for the autoplay toggle change
@@ -4151,7 +4275,7 @@ function handleTalkgroupAutoplayChange(event) {
 }
 
 // NEW: Function to start polling for new calls in the modal
-function startTalkgroupPolling(talkgroupId) {
+function startTalkgroupPolling(talkgroupId, run) {
     // Clear any existing interval first
     if (talkgroupPollingInterval) {
         clearInterval(talkgroupPollingInterval);
@@ -4160,13 +4284,15 @@ function startTalkgroupPolling(talkgroupId) {
     // console.log(`Starting polling for talkgroup ${talkgroupId}...`); // Reduced logging
 
     talkgroupPollingInterval = setInterval(() => {
-        pollForNewTalkgroupCalls(talkgroupId);
+        pollForNewTalkgroupCalls(talkgroupId, run);
     }, 5000); // Poll every 5 seconds (reverted from 3)
 }
 
 // NEW: Function that actually performs the poll
-function pollForNewTalkgroupCalls(talkgroupId) {
-    if (!isTalkgroupModalOpen || currentOpenTalkgroupId !== talkgroupId) {
+let talkgroupPollBusy = false;
+function pollForNewTalkgroupCalls(talkgroupId, run) {
+    if (talkgroupPollBusy) return; // the last poll has not answered yet
+    if (!isTalkgroupModalOpen || currentOpenTalkgroupId !== talkgroupId || run !== talkgroupModalRun) {
         // Modal closed or changed talkgroup, stop polling (should be handled by close, but safety check)
         if (talkgroupPollingInterval) clearInterval(talkgroupPollingInterval);
         talkgroupPollingInterval = null;
@@ -4175,12 +4301,23 @@ function pollForNewTalkgroupCalls(talkgroupId) {
 
     // Use the timestamp of the newest item currently in the modal list
     const listElement = document.getElementById('talkgroup-list');
-    const firstItem = listElement?.querySelector('.talkgroup-list-item');
-    const newestCallIdInList = firstItem ? parseInt(firstItem.dataset.callId, 10) : 0;
+    // Until the list has loaded there is nothing to poll from.
+    if (isLoadingMoreTalkgroupCalls && currentTalkgroupOffset === 0) return;
+    // The calls of the last 10 minutes before the newest one listed. (Asking by
+    // id put a call a recorder sent late on top, and missed one that got its
+    // text after a newer call did.) Those not listed yet go where their time
+    // puts them. An empty channel asks for its newest calls.
+    let newestListed = null;
+    if (listElement) historyRows(listElement).forEach(row => {
+        const ts = Number(row.dataset.ts);
+        if (Number.isFinite(ts) && (newestListed === null || ts > newestListed)) newestListed = ts;
+    });
+    const pollQuery = newestListed !== null
+        ? `sinceTime=${Math.max(1, newestListed - HISTORY_POLL_MARGIN_S)}`
+        : `limit=${talkgroupPageLimit}&offset=0`;
 
-    // Fetch calls newer than the newest one we already have displayed
-    // Note: Using ID assumes IDs are sequential and increasing with time
-    fetch(`/api/talkgroup/${talkgroupId}/calls?sinceId=${newestCallIdInList}`)
+    talkgroupPollBusy = true;
+    fetch(`/api/talkgroup/${talkgroupId}/calls?${pollQuery}`)
         .then(response => {
             if (!response.ok) {
                 throw new Error(`HTTP error! status: ${response.status}`);
@@ -4188,83 +4325,94 @@ function pollForNewTalkgroupCalls(talkgroupId) {
             return response.json();
         })
         .then(newCalls => {
-            if (newCalls && newCalls.length > 0) {
-                // console.log(`Poll received ${newCalls.length} new call(s) for talkgroup ${talkgroupId}`); // Reduced logging
-                const placeholder = listElement.querySelector('.loading-placeholder');
-                if (placeholder) placeholder.remove(); // Remove placeholder if present
+            if (run !== talkgroupModalRun || !isTalkgroupModalOpen) return; // closed or another channel meanwhile
+            if (!Array.isArray(newCalls) || !newCalls.length) return;
 
-                // Sort potentially multiple new calls by timestamp (newest first for prepending)
-                newCalls.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+            // Oldest first, so new calls play in the order they were recorded
+            newCalls.sort((a, b) => a.timestamp - b.timestamp || a.id - b.id);
 
-                newCalls.forEach(call => {
-                     // Double-check we haven't already added this ID (e.g., from rapid polling)
-                     if (!listElement.querySelector(`.talkgroup-list-item[data-call-id="${call.id}"]`)) {
-                        const newItem = createTalkgroupListItem(call);
-                        newItem.classList.add('new-item-highlight');
-                        listElement.prepend(newItem);
-
-                        // Initialize WaveSurfer for the new item and provide the autoplay callback
-                        if (call.id) { // Check if ID exists (audio should exist)
-                           setTimeout(() => { // Keep setTimeout(0) to ensure newItem is in DOM
-                               initWaveSurfer(
-                                   call.id, 
-                                   `/audio/${call.id}`, 
-                                   talkgroupModalWavesurfers, 
-                                   () => { // Define the onReadyCallback inline here
-                                       if (talkgroupModalAutoplay && isTalkgroupModalOpen && currentOpenTalkgroupId === talkgroupId) {
-                                            console.log(`[Autoplay] WaveSurfer ready for ${call.id}, attempting autoplay.`);
-                                            playWaveSurferAudio(call.id, talkgroupModalWavesurfers);
-                                       }
-                                   }, 
-                                   `tg-waveform-${call.id}`
-                               );
-                           }, 0);
-                        }
-                     }
+            let added = 0;
+            newCalls.forEach(call => {
+                if (!call || call.id == null) return;
+                if (listElement.querySelector(`.talkgroup-list-item[data-call-id="${call.id}"]`)) return;
+                const ts = Number(call.timestamp) || 0;
+                // The first row it is newer than (newest first; the same order as the pages)
+                const rows = Array.from(historyRows(listElement));
+                const before = rows.find(row => {
+                    const rowTs = Number(row.dataset.ts) || 0;
+                    return ts > rowTs || (ts === rowTs && Number(call.id) > Number(row.dataset.callId));
                 });
+                // Older than every row loaded: the next page brings it.
+                if (!before && hasMoreTalkgroupCalls && rows.length) return;
+                const newItem = createTalkgroupListItem(call); // its waveform loads once, in view
+                newItem.classList.add('new-item-highlight');
+                if (before) listElement.insertBefore(newItem, before);
+                else listElement.appendChild(newItem);
+                added++;
+                // Played one after another, oldest first (each used to cut off the one before).
+                if (talkgroupModalAutoplay && ts > historyAutoplayAfter) historyAutoplayQueue.push(String(call.id));
+            });
+            if (!added) return; // each poll also returns the calls already listed
+            const placeholder = listElement.querySelector('.loading-placeholder');
+            if (placeholder) placeholder.remove(); // Remove placeholder if present
+            // Each went in among the rows loaded: the next page starts that much later.
+            currentTalkgroupOffset += added;
+            playNextHistoryCall();
 
-                // Optional: Prune old items if list gets too long
-                const maxItems = 100;
-                while (listElement.children.length > maxItems) {
-                    const oldestItem = listElement.lastElementChild;
-                    const oldCallId = oldestItem.dataset.callId;
-                    if (talkgroupModalWavesurfers[oldCallId]) {
-                        talkgroupModalWavesurfers[oldCallId].destroy();
-                        delete talkgroupModalWavesurfers[oldCallId];
-                    }
-                    listElement.removeChild(oldestItem);
+            // A long list lets go of its oldest rows, never ones on screen.
+            const maxItems = 100;
+            const rows = Array.from(historyRows(listElement));
+            const listBottom = listElement.getBoundingClientRect().bottom;
+            for (let i = rows.length - 1; i >= maxItems; i--) {
+                const oldestItem = rows[i];
+                if (oldestItem.getBoundingClientRect().top < listBottom) break; // on screen
+                const oldCallId = oldestItem.dataset.callId;
+                if (talkgroupModalWavesurfers[oldCallId]) {
+                    try { talkgroupModalWavesurfers[oldCallId].destroy(); } catch (_) { /* loading */ }
+                    delete talkgroupModalWavesurfers[oldCallId];
                 }
+                if (historyWaveObserver) historyWaveObserver.unobserve(oldestItem);
+                oldestItem.remove();
+                currentTalkgroupOffset--;
+                hasMoreTalkgroupCalls = true; // scrolling down loads them again
             }
         })
         .catch(error => {
             console.warn(`Polling error for talkgroup ${talkgroupId}:`, error);
-            // Optionally stop polling on repeated errors?
-        });
+        })
+        .then(() => { talkgroupPollBusy = false; });
 }
 
 
 
+// A tap on a note whose reason is in its tooltip ("unit", "no pin",
+// "filtered") shows the reason: phones have no hover. Capture phase, as map
+// popups stop clicks from going further.
+document.addEventListener('click', event => {
+    const note = event.target.closest && event.target.closest('.incident-call-tag[title], .search-result-where[title]');
+    if (note) showNotification(note.getAttribute('title'), 'info');
+}, true);
+
 function showNotification(message, type = 'success') {
   const notification = document.createElement('div');
   notification.className = 'notification';
+  // Where it sits comes from the stylesheet (.notification): an inline place
+  // kept phones' toasts behind the bottom panel.
   notification.style.cssText = `
-    position: fixed;
-    bottom: 20px;
-    right: 20px;
-    background-color: ${type === 'success' ? 'var(--hover-color)' : '#330000'};
-    color: ${type === 'success' ? 'var(--text-color)' : '#ff0000'};
-    border: 1px solid ${type === 'success' ? 'var(--border-color)' : '#ff0000'};
+    background-color: ${type !== 'error' ? 'var(--hover-color)' : '#330000'};
+    color: ${type !== 'error' ? 'var(--text-color)' : '#ff0000'};
+    border: 1px solid ${type !== 'error' ? 'var(--border-color)' : '#ff0000'};
     padding: 15px 20px;
     border-radius: 4px;
     font-family: 'Share Tech Mono', monospace;
     z-index: 2000;
-    box-shadow: 0 0 10px ${type === 'success' ? 'rgba(0, 255, 0, 0.3)' : 'rgba(255, 0, 0, 0.3)'};
+    box-shadow: 0 0 10px ${type !== 'error' ? 'rgba(0, 255, 0, 0.3)' : 'rgba(255, 0, 0, 0.3)'};
     animation: notificationSlideIn 0.3s ease-out;
   `;
   
   notification.innerHTML = `
     <div class="flex items-center">
-      <span style="margin-right: 8px;">${type === 'success' ? '✓' : '✕'}</span>
+      ${type === 'info' ? '' : `<span style="margin-right: 8px;">${type === 'success' ? '✓' : '✕'}</span>`}
       <span>${escapeText(message)}</span>
     </div>
   `;
@@ -4286,8 +4434,6 @@ function showNotification(message, type = 'success') {
 function setupUserManagement() {
     const userMenuBtn = document.getElementById('user-menu-btn');
     const dropdownContent = document.getElementById('user-menu-content');
-    const addUserBtn = document.getElementById('add-user-btn');
-    const viewUsersBtn = document.getElementById('view-users-btn');
     
     // Toggle dropdown
     if (userMenuBtn) {
@@ -4316,141 +4462,7 @@ function setupUserManagement() {
         }
     });
     
-    // Add User button click
-    if (addUserBtn) {
-        addUserBtn.addEventListener('click', function(e) {
-            e.preventDefault();
-            showAddUserModal();
-        });
-    }
-    
-    // View Users button click
-    if (viewUsersBtn) {
-        viewUsersBtn.addEventListener('click', function(e) {
-            e.preventDefault();
-            showViewUsersModal();
-        });
-    }
-    
-    // Call Purge button click
-    const callPurgeBtn = document.getElementById('call-purge-btn');
-    if (callPurgeBtn) {
-        callPurgeBtn.addEventListener('click', function(e) {
-            e.preventDefault();
-            showCallPurgeModal();
-            dropdownContent.classList.remove('show');
-        });
-    }
-    
-    // Setup modal forms
-    setupAddUserForm();
     setupModalCancelButtons();
-    setupCallPurgeModal();
-}
-
-function showAddUserModal() {
-    const modal = document.getElementById('add-user-modal');
-    if (modal) {
-        modal.style.display = 'block';
-    }
-}
-
-function showViewUsersModal() {
-    const modal = document.getElementById('view-users-modal');
-    if (modal) {
-        loadUsersList();
-        modal.style.display = 'block';
-    }
-}
-
-function setupAddUserForm() {
-    const form = document.getElementById('add-user-form');
-    if (form) {
-        form.addEventListener('submit', function(e) {
-            e.preventDefault();
-            
-            const username = document.getElementById('new-username').value;
-            const password = document.getElementById('new-password').value;
-            
-            fetch('/api/users', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({ username, password })
-            })
-            .then(response => response.json())
-            .then(data => {
-                if (data.error) {
-                    showNotification(data.error, 'error');
-                } else {
-                    showNotification('User added successfully', 'success');
-                    document.getElementById('add-user-modal').style.display = 'none';
-                    form.reset();
-                }
-            })
-            .catch(error => {
-                showNotification('Error adding user', 'error');
-                console.error('Error:', error);
-            });
-        });
-    }
-}
-
-function loadUsersList() {
-    const usersList = document.getElementById('users-list');
-    if (usersList) {
-        usersList.innerHTML = 'Loading users...';
-        
-        fetch('/api/users')
-            .then(response => response.json())
-            .then(users => {
-                usersList.innerHTML = users.map(user => `
-                    <div class="user-item">
-                        <div class="user-info">
-                            <strong>${escapeText(user.username)}</strong><br>
-                            <small>Created: ${new Date(user.created_at).toLocaleString()}</small>
-                        </div>
-                        <div class="user-actions">
-                            <button class="delete-user-btn" data-user-id="${escapeText(user.id)}">Delete</button>
-                        </div>
-                    </div>
-                `).join('');
-                
-                // Add event listeners for delete buttons
-                document.querySelectorAll('.delete-user-btn').forEach(button => {
-                    button.addEventListener('click', function() {
-                        const userId = this.getAttribute('data-user-id');
-                        deleteUser(userId);
-                    });
-                });
-            })
-            .catch(error => {
-                usersList.innerHTML = 'Error loading users.';
-                console.error('Error:', error);
-            });
-    }
-}
-
-function deleteUser(userId) {
-    if (confirm('Are you sure you want to delete this user?')) {
-        fetch(`/api/users/${userId}`, {
-            method: 'DELETE'
-        })
-        .then(response => response.json())
-        .then(data => {
-            if (data.error) {
-                showNotification(data.error, 'error');
-            } else {
-                showNotification('User deleted successfully', 'success');
-                loadUsersList(); // Reload the users list
-            }
-        })
-        .catch(error => {
-            showNotification('Error deleting user', 'error');
-            console.error('Error:', error);
-        });
-    }
 }
 
 function setupModalCancelButtons() {
@@ -4461,132 +4473,11 @@ function setupModalCancelButtons() {
     });
 }
 
-function setupSessionManagement() {
-    // Get the existing "Manage Sessions" button by its ID
-    const manageSessionsBtn = document.getElementById('manage-sessions-btn');
-
-    if (manageSessionsBtn) {
-        // Add an event listener to the button
-        manageSessionsBtn.addEventListener('click', function(e) {
-            e.preventDefault();
-            showSessionsModal();
-        });
-    } else {
-        console.error('Manage Sessions button not found');
-    }
-}
-
-function showSessionsModal() {
-    const modal = document.getElementById('sessions-modal');
-    if (modal) {
-        loadUsersForDropdown(); // Load users into the dropdown
-        loadSessionsList(); // Load sessions for the default or selected user
-        modal.style.display = 'block';
-    }
-}
-
-function loadUsersForDropdown() {
-    const userDropdown = document.getElementById('user-dropdown');
-    if (!userDropdown) return;
-    
-    fetch('/api/users')
-        .then(response => response.json())
-        .then(users => {
-            // Clear existing options
-            userDropdown.innerHTML = '';
-            // Add an option to select all users (optional, for admins)
-            const allUsersOption = document.createElement('option');
-            allUsersOption.value = 'all';
-            allUsersOption.textContent = 'All Users';
-            userDropdown.appendChild(allUsersOption);
-
-            // Populate dropdown with users
-            users.forEach(user => {
-                const option = document.createElement('option');
-                option.value = user.id;
-                option.textContent = user.username;
-                userDropdown.appendChild(option);
-            });
-
-            // Add event listener for dropdown change
-            userDropdown.addEventListener('change', () => {
-                loadSessionsList(); // Reload sessions when user selection changes
-            });
-        })
-        .catch(error => {
-            console.error('Error loading users for dropdown:', error);
-        });
-}
-
-function loadSessionsList() {
-    const sessionsList = document.getElementById('sessions-list');
-    if (!sessionsList) return;
-    
-    const userDropdown = document.getElementById('user-dropdown');
-    const selectedUserId = userDropdown ? userDropdown.value : 'all';
-
-    sessionsList.innerHTML = '<div class="loading">Loading sessions...</div>';
-
-    // Build the URL with the selected user ID
-    let url = '/api/sessions';
-    if (selectedUserId && selectedUserId !== 'all') {
-        url += `?userId=${selectedUserId}`;
-    }
-
-    fetch(url)
-        .then(response => response.json())
-        .then(sessions => {
-            sessionsList.innerHTML = sessions.length ? sessions.map((session) => `
-                <div class="session-item ${session.token === currentSessionToken ? 'current-session' : ''}">
-                    <div class="session-info">
-                        <div class="session-details">
-                            <strong>${escapeText(session.username)}</strong>
-                            ${session.token === currentSessionToken ? ' (Current Session)' : ''}<br>
-                            <small>Created: ${new Date(session.created_at).toLocaleString()}</small><br>
-                            <small>Expires: ${new Date(session.expires_at).toLocaleString()}</small>
-                            <div class="device-info">
-                                <small>${escapeText(session.user_agent || 'Unknown Device')}</small><br>
-                                <small>IP: ${escapeText(session.ip_address || 'Unknown')}</small>
-                            </div>
-                        </div>
-                        <div class="session-actions">
-                            ${session.token !== currentSessionToken ? 
-                                `<button class="terminate-session-btn" onclick="terminateSession('${session.token}')">
-                                    Terminate
-                                </button>` : 
-                                ''
-                            }
-                        </div>
-                    </div>
-                </div>
-            `).join('') : '<div class="no-sessions">No active sessions found</div>';
-        })
-        .catch(error => {
-            console.error('Error loading sessions:', error);
-            sessionsList.innerHTML = '<div class="error">Error loading sessions</div>';
-        });
-}
-
-function terminateSession(token) {
-    if (confirm('Are you sure you want to terminate this session?')) {
-        fetch(`/api/sessions/${token}`, {
-            method: 'DELETE'
-        })
-        .then(response => response.json())
-        .then(data => {
-            showNotification('Session terminated successfully', 'success');
-            loadSessionsList();
-        })
-        .catch(error => {
-            console.error('Error terminating session:', error);
-            showNotification('Error terminating session', 'error');
-        });
-    }
-}
 // Function to check if current user is admin
 async function checkAdminStatus() {
   try {
     const response = await fetch('/api/auth/is-admin');
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
     const wasAdmin = isAdminUser;
     const wasAuthEnabled = authEnabled;
@@ -4612,9 +4503,9 @@ async function checkAdminStatus() {
       updateExistingMarkersForAdminStatus();
     }
   } catch (error) {
+    // A failed check (network blip) keeps what was known; it never grants or
+    // takes away the admin tools.
     console.error('[Auth] Error checking admin status:', error);
-    isAdminUser = false;
-    authEnabled = false;
   }
 }
 
@@ -4622,12 +4513,12 @@ async function checkAdminStatus() {
 function updateExistingMarkersForAdminStatus() {
   console.log(`[Auth] Updating existing markers for admin status: ${isAdminUser}`);
   
-  // Update all existing markers
+  // Show or hide each pin's Edit Marker in place (open popups used to be
+  // closed instead, which stopped their audio).
   Object.keys(markers).forEach(callId => {
     const marker = markers[callId];
-    if (marker && marker.isPopupOpen()) {
-      // If popup is open, close it to force refresh
-      marker.closePopup();
+    if (marker && marker.correctionLink) {
+      marker.correctionLink.style.display = isAdminUser ? '' : 'none';
     }
   });
 }
@@ -4691,7 +4582,6 @@ async function initializeApp() {
     // Now we can safely set up the volume control
     setupVolumeControl();
     
-    attemptAutoplay();
     initMap();
     setupCallsAndUpdates();
     setupSearch();
@@ -4700,7 +4590,7 @@ async function initializeApp() {
     setupHeatmapControls();
     setupLiveFeed();
     setupUserLocationButton(); // ADDED: Setup for the new location button
-    loadCalls(timeRangeHours);
+    loadCalls();
     setupUserManagement();
     setupSidebarToggle();
 
@@ -4720,13 +4610,11 @@ async function initializeApp() {
         .then(response => response.json())
         .then(data => {
             currentSessionToken = data.session?.token;
-            setupSessionManagement();
             // Re-check admin status after session setup
             checkAdminStatus();
         })
         .catch(error => {
             console.error('Error getting current session:', error);
-            setupSessionManagement();
         });
     // (Removed a duplicate loadCalls() that ran a second redundant fetch on load.)
 }
@@ -4758,6 +4646,7 @@ function loadSummary() {
       // Add highlights if available. Each opens its call (see setupSearch),
       // and the search box also matches their words.
       summaryHighlights = Array.isArray(data.highlights) ? data.highlights : [];
+      if (currentSearchTerm.length >= 2) refreshPinVisibility();
       summaryHighlights.forEach(highlight => {
         const id = Number(highlight.id);
         const open = Number.isInteger(id) && id > 0 ? ` class="summary-call" data-call-id="${id}" title="Open this call"` : '';
@@ -4838,116 +4727,6 @@ document.addEventListener('input', function(e) {
 });
 */
 
-// NEW: Function to setup the global volume control listener
-function setupGlobalVolumeControl() {
-    // Get the volume slider element - MUST BE DIFFERENT from heatmap slider
-    const volumeSlider = document.getElementById('global-volume');
-    if (!volumeSlider) {
-        console.error("Global volume slider not found!");
-        return;
-    }
-    
-    if (volumeSlider.id === 'heatmap-intensity') {
-        console.error("CRITICAL ERROR: Volume slider has wrong ID! Should be 'global-volume', not 'heatmap-intensity'");
-        return;
-    }
-    
-    // First remove all existing event listeners
-    const newSlider = volumeSlider.cloneNode(true);
-    if (volumeSlider.parentNode) {
-        volumeSlider.parentNode.replaceChild(newSlider, volumeSlider);
-    } else {
-        console.error("Slider has no parent node!");
-        return;
-    }
-    
-    // For clarity, add a custom attribute
-    newSlider.setAttribute('data-slider-type', 'volume');
-    
-    // Set initial slider value
-    newSlider.value = globalVolumeLevel;
-    updateSliderFill(newSlider);
-    
-    // Single event handler function for all volume change events
-    const handleVolumeChange = function(e) {
-        // Validate this is the correct slider
-        if (this.id !== 'global-volume') {
-            console.error(`Wrong slider triggered volume change! ID: ${this.id}`);
-            return;
-        }
-        
-        const value = parseFloat(this.value);
-        
-        // Apply the volume
-        setGlobalVolume(value);
-        
-        // Prevent event from bubbling up to avoid conflict with other sliders
-        e.stopPropagation();
-    };
-    
-    // Use multiple events for complete browser compatibility
-    newSlider.addEventListener('input', handleVolumeChange);
-    newSlider.addEventListener('change', handleVolumeChange);
-    
-    // Also add mouseup and touchend events to catch all possible interactions
-    newSlider.addEventListener('mouseup', handleVolumeChange);
-    newSlider.addEventListener('touchend', handleVolumeChange);
-    
-    // Initialize by applying the current volume globally
-    setGlobalVolume(globalVolumeLevel);
-}
-
-// Global function to set all audio volumes
-function setGlobalVolume(volume) {
-    // Clamp volume to 0-1 range
-    volume = Math.max(0, Math.min(1, parseFloat(volume)));
-    
-    // Update global variable
-    globalVolumeLevel = volume;
-    
-    // Update all gain nodes if they exist
-    if (window.audioContext && window.globalGainNode) {
-        try {
-            // Immediately set the value property
-            window.globalGainNode.gain.value = volume;
-            
-            // Also use the time-based method for smooth transitions
-            window.globalGainNode.gain.setValueAtTime(volume, window.audioContext.currentTime);
-        } catch (err) {
-            console.error("Error setting gain node volume:", err);
-        }
-    }
-    
-    // Update all wavesurfer instances in main map
-    Object.keys(wavesurfers).forEach(callId => {
-        if (wavesurfers[callId]) {
-            try {
-                wavesurfers[callId].setVolume(volume);
-            } catch (err) {
-                console.warn(`Error setting volume for wavesurfer ${callId}:`, err);
-            }
-        }
-    });
-    
-    // Update all wavesurfer instances in talkgroup modal
-    Object.keys(talkgroupModalWavesurfers).forEach(callId => {
-        if (talkgroupModalWavesurfers[callId]) {
-            try {
-                talkgroupModalWavesurfers[callId].setVolume(volume);
-            } catch (err) {
-                console.warn(`Error setting volume for modal wavesurfer ${callId}:`, err);
-            }
-        }
-    });
-    
-    // Update any volume sliders that may exist
-    const volumeSlider = document.getElementById('global-volume');
-    if (volumeSlider && volumeSlider.value !== volume.toString()) {
-        volumeSlider.value = volume;
-        updateSliderFill(volumeSlider);
-    }
-}
-
 // NEW Handler for Live Feed Updates
 // --- Live Feed ---
 // Pick channels to listen to. Each new call on them, with a pin or not, is
@@ -4986,7 +4765,20 @@ function setupLiveFeed() {
         </div>
         <div class="live-feed-list"></div>`;
     liveFeedDisplayContainer.querySelector('.live-feed-edit').addEventListener('click', openLiveFeedModal);
-    liveFeedDisplayContainer.querySelector('.live-feed-stop').addEventListener('click', stopLiveFeed);
+    // Stop forgets every channel picked: it asks with a second tap (3 seconds).
+    liveFeedDisplayContainer.querySelector('.live-feed-stop').addEventListener('click', event => {
+        const button = event.currentTarget;
+        clearTimeout(button.disarmTimer);
+        if (!button.dataset.armed) {
+            button.dataset.armed = '1';
+            button.textContent = 'Sure?';
+            button.disarmTimer = setTimeout(() => { delete button.dataset.armed; button.textContent = 'Stop'; }, 3000);
+            return;
+        }
+        delete button.dataset.armed;
+        button.textContent = 'Stop';
+        stopLiveFeed();
+    });
     liveFeedDisplayContainer.querySelector('.live-feed-skip').addEventListener('click', skipLiveFeedCall);
 
     // Phone browsers play nothing by itself until the page has been tapped once:
@@ -5102,11 +4894,13 @@ function updateLiveFeedBar() {
     refreshLiveFeedPins();
 }
 
-// A line gets a Show button once its call has a pin (placing can take a moment).
+// A line gets a Show button once its call has a pin on the map (placing can
+// take a moment; a search, a category or the time range can hide the pin).
 function refreshLiveFeedPins() {
     if (!liveFeedDisplayContainer) return;
     liveFeedDisplayContainer.querySelectorAll('.live-feed-item').forEach(row => {
-        row.querySelector('.live-feed-show').hidden = callPinFor(Number(row.dataset.callId)) == null;
+        const pinId = callPinFor(Number(row.dataset.callId));
+        row.querySelector('.live-feed-show').hidden = pinId == null || !allMarkers[pinId].visible;
     });
 }
 
@@ -5193,6 +4987,9 @@ function displayLiveFeedItem(call) {
         <span class="live-feed-text">${pageTonesBadge(call)} <span class="transcription-text"></span></span>
         <button type="button" class="live-feed-btn live-feed-show" hidden>Show</button>`;
     setLiveFeedText(row, pending ? (tonesOnly ? '' : 'Transcribing...') : call.transcription);
+    // A tap on the words shows all of them (one line only had the start; the
+    // rest was in a tooltip a phone cannot show).
+    row.querySelector('.live-feed-text').addEventListener('click', () => row.classList.toggle('expanded'));
     row.querySelector('.live-feed-play').addEventListener('click', () => {
         if (liveFeedPlaying && String(liveFeedPlaying.call.id) === row.dataset.callId) skipLiveFeedCall();
         else playLiveFeedNow(call);
@@ -5274,7 +5071,7 @@ function queueLiveFeedCall(call) {
 }
 
 function playNextLiveFeedCall() {
-    if (liveFeedPlaying || autoSound) return;
+    if (liveFeedPlaying || autoSound || manualCallPlaying()) return; // it goes on when that call stops
     const call = liveFeedQueue.shift();
     if (call) startLiveFeedSound(call);
     else updateLiveFeedBar();
@@ -5283,8 +5080,8 @@ function playNextLiveFeedCall() {
 // Play on a line: that call now, then the ones waiting.
 function playLiveFeedNow(call) {
     unlockPageSound();
-    stopAutoSound();
     stopLiveFeedSound();
+    stopOtherCalls();
     startLiveFeedSound(call);
 }
 
@@ -5323,6 +5120,13 @@ async function startLiveFeedSound(call) {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const buffer = await ctx.decodeAudioData(await response.arrayBuffer());
         if (liveFeedPlaying !== playing) return; // stopped or skipped meanwhile
+        if (autoSound || manualCallPlaying()) {
+            // Another call started while this one loaded: it waits for that one.
+            liveFeedPlaying = null;
+            liveFeedQueue.unshift(call);
+            updateLiveFeedBar();
+            return;
+        }
         const source = ctx.createBufferSource();
         source.buffer = buffer;
         if (window.globalGainNode) window.globalGainNode.gain.value = globalVolumeLevel;
@@ -5347,64 +5151,7 @@ async function startLiveFeedSound(call) {
     }
 }
 
-// NOTE: Removed empty stub re-definitions of setupGlobalVolumeControl() and
-// initAudioContext() that previously appeared here. Because of function
-// hoisting, those empty stubs silently overrode the real implementations
-// (defined earlier at the top of this file), disabling volume control and the
-// audio context. The real implementations are now the only definitions.
-
 // --- END Live Feed Functions ---
-
-// DEBUG: Volume testing functions
-function debugVolume(newVolume) {
-    if (newVolume !== undefined) {
-        setGlobalVolume(newVolume);
-        console.log(`%c[VOLUME DEBUG] Set volume to ${newVolume}`, 'color: green; font-weight: bold');
-        
-        // Also update the slider directly
-        const slider = document.getElementById('global-volume');
-        if (slider) {
-            slider.value = newVolume;
-            updateSliderFill(slider);
-            console.log(`%c[VOLUME DEBUG] Slider value set to ${slider.value}`, 'color: green;');
-        } else {
-            console.log(`%c[VOLUME DEBUG] Could not find slider element!`, 'color: red;');
-        }
-    } else {
-        console.log(`%c[VOLUME DEBUG] Current volume level: ${globalVolumeLevel}`, 'color: blue; font-weight: bold');
-        console.log(`%c[VOLUME DEBUG] AudioContext:`, 'color: blue');
-        console.log(window.audioContext ? window.audioContext : 'Not initialized');
-        console.log(`%c[VOLUME DEBUG] GainNode:`, 'color: blue');
-        console.log(window.globalGainNode ? window.globalGainNode : 'Not initialized');
-        if (window.globalGainNode) {
-            console.log(`%c[VOLUME DEBUG] GainNode value: ${window.globalGainNode.gain.value}`, 'color: green');
-        }
-        
-        // Check slider status
-        const slider = document.getElementById('global-volume');
-        if (slider) {
-            console.log(`%c[VOLUME DEBUG] Slider found: id=${slider.id}, value=${slider.value}`, 'color: green;');
-            console.log(slider);
-            
-            // Try to set up the slider again
-            console.log(`%c[VOLUME DEBUG] Attempting to fix slider...`, 'color: orange;');
-            setupGlobalVolumeControl();
-        } else {
-            console.log(`%c[VOLUME DEBUG] Slider not found in DOM!`, 'color: red;');
-        }
-    }
-    
-    return "Volume debugging complete";
-}
-
-// Make debugVolume available globally
-window.debugVolume = debugVolume;
-
-// Function to handle authentication state changes (can be called from login/logout)
-window.handleAuthStateChange = function() {
-    console.log('[Auth] Authentication state changed, checking admin status...');
-    checkAdminStatus();
-};
 
 // Global function to set all audio volumes
 function setGlobalVolume(volume) {
@@ -5542,12 +5289,17 @@ function fetchMoreTalkgroupCalls() {
     const nextOffset = currentTalkgroupOffset; // Offset is the number of items already loaded
     const fetchUrl = `/api/talkgroup/${currentOpenTalkgroupId}/calls?limit=${talkgroupPageLimit}&offset=${nextOffset}`;
     console.log(`[TalkgroupModal] Fetching next page: ${fetchUrl}`);
+    const run = talkgroupModalRun;
+    const current = () => run === talkgroupModalRun && isTalkgroupModalOpen;
 
     fetch(fetchUrl)
-        .then(response => response.json())
+        .then(response => { if (!response.ok) throw new Error(`HTTP ${response.status}`); return response.json(); })
         .then(calls => {
+            if (!current()) return; // closed, or another channel's history now
             if (calls && calls.length > 0) {
                 calls.forEach(call => {
+                    // Already listed (a page boundary moved): not twice.
+                    if (listElement && listElement.querySelector(`.talkgroup-list-item[data-call-id="${call.id}"]`)) return;
                     const listItem = createTalkgroupListItem(call);
                     if (listElement) listElement.appendChild(listItem);
                 });
@@ -5566,11 +5318,13 @@ function fetchMoreTalkgroupCalls() {
             }
         })
         .catch(error => {
+            if (!current()) return;
             console.error('Error fetching more talkgroup calls:', error);
             if (loadingIndicator) loadingIndicator.textContent = 'Error loading more.';
              hasMoreTalkgroupCalls = false; // Stop trying on error
         })
         .finally(() => {
+            if (!current()) { loadingIndicator.remove(); return; }
             isLoadingMoreTalkgroupCalls = false;
             // Remove loading indicator unless it was changed to "End of history" or "Error"
              if (loadingIndicator && loadingIndicator.textContent === 'Loading more...') {
@@ -5753,537 +5507,5 @@ function setupUserLocationButton() {
 }
 // END NEW: User Location Feature
 
-// Call Purge Modal Functions
-function setupCallPurgeModal() {
-    const callPurgeModal = document.getElementById('call-purge-modal');
-    const purgeTalkgroupSearch = document.getElementById('purge-talkgroup-search');
-    const purgeTalkgroupList = document.getElementById('purge-talkgroup-list');
-    const purgeCategorySelect = document.getElementById('purge-category-select');
-    const purgeCustomTimeToggle = document.getElementById('purge-custom-time-toggle');
-    const purgeCustomTimeInputs = document.getElementById('purge-custom-time-inputs');
-    const purgeConfirmBtn = document.getElementById('purge-confirm-btn');
-    
-    // Initialize category dropdown
-    populatePurgeCategoryDropdown();
-    
-    // Initialize talkgroup list
-    populatePurgeTalkgroupList();
-    
-    // Search functionality
-    if (purgeTalkgroupSearch) {
-        purgeTalkgroupSearch.addEventListener('input', handlePurgeTalkgroupSearch);
-    }
-    
-    // Custom time toggle
-    if (purgeCustomTimeToggle) {
-        purgeCustomTimeToggle.addEventListener('change', function() {
-            purgeCustomTimeInputs.style.display = this.checked ? 'block' : 'none';
-        });
-    }
-    
-    // Time preset buttons
-    document.querySelectorAll('.time-preset-btn').forEach(btn => {
-        btn.addEventListener('click', function() {
-            // Remove active class from all buttons
-            document.querySelectorAll('.time-preset-btn').forEach(b => b.classList.remove('active'));
-            // Add active class to clicked button
-            this.classList.add('active');
-            
-            // Set custom time inputs to hidden
-            purgeCustomTimeToggle.checked = false;
-            purgeCustomTimeInputs.style.display = 'none';
-        });
-    });
-    
-    // Purge confirm button
-    if (purgeConfirmBtn) {
-        purgeConfirmBtn.addEventListener('click', executeCallPurge);
-    }
-    
-    // Undo last purge button
-    const undoLastPurgeBtn = document.getElementById('undo-last-purge-btn');
-    if (undoLastPurgeBtn) {
-        undoLastPurgeBtn.addEventListener('click', undoLastPurge);
-    }
-    
-    // Set default date/time values
-    setDefaultPurgeDateTime();
-}
-
-function showCallPurgeModal() {
-    const modal = document.getElementById('call-purge-modal');
-    if (modal) {
-        // Check if user has admin access when auth is enabled
-        if (authEnabled && !isAdminUser) {
-            alert('Admin access required to purge calls.');
-            return;
-        }
-        
-        modal.style.display = 'block';
-        populatePurgeTalkgroupList();
-        setDefaultPurgeDateTime();
-        
-        // Reset form state
-        document.querySelectorAll('.time-preset-btn').forEach(b => b.classList.remove('active'));
-        document.getElementById('purge-custom-time-toggle').checked = false;
-        document.getElementById('purge-custom-time-inputs').style.display = 'none';
-        
-        // Check if undo is available
-        checkUndoAvailability();
-    }
-}
-
-function populatePurgeCategoryDropdown() {
-    const categorySelect = document.getElementById('purge-category-select');
-    if (!categorySelect) return;
-    
-    // Clear existing options
-    categorySelect.innerHTML = '<option value="">All Categories</option>';
-    
-    // Fetch categories from the API
-    fetch('/api/categories')
-        .then(response => response.json())
-        .then(categories => {
-            categories.forEach(category => {
-                const option = document.createElement('option');
-                option.value = category;
-                option.textContent = category;
-                categorySelect.appendChild(option);
-            });
-        })
-        .catch(error => {
-            console.error('Error loading categories for purge:', error);
-            // Fallback to existing categories if API fails
-            Object.keys(categoryCounts).forEach(category => {
-                const option = document.createElement('option');
-                option.value = category;
-                option.textContent = category;
-                categorySelect.appendChild(option);
-            });
-        });
-}
-
-function populatePurgeTalkgroupList() {
-    const talkgroupList = document.getElementById('purge-talkgroup-list');
-    if (!talkgroupList) return;
-    
-    talkgroupList.innerHTML = '<div class="loading-placeholder">Loading talkgroups...</div>';
-    
-    fetch('/api/talkgroups')
-        .then(response => response.json())
-        .then(talkgroups => {
-            if (talkgroups.length === 0) {
-                talkgroupList.innerHTML = '<div class="loading-placeholder">No talkgroups found.</div>';
-                return;
-            }
-            
-            talkgroupList.innerHTML = `
-                <div class="purge-talkgroup-item">
-                    <input type="checkbox" id="purge-tg-all" data-tg-id="all" />
-                    <label for="purge-tg-all"><strong>All Talkgroups</strong></label>
-                </div>
-                <hr style="margin: 8px 0; border: none; border-top: 1px solid #ccc;">
-                ${talkgroups.map(tg => `
-                    <div class="purge-talkgroup-item">
-                        <input type="checkbox" id="purge-tg-${escapeText(tg.id)}" data-tg-id="${escapeText(tg.id)}" class="individual-tg" />
-                        <label for="purge-tg-${escapeText(tg.id)}">${escapeText(tg.name)}</label>
-                    </div>
-                `).join('')}
-            `;
-            
-            // Add event listeners for "All Talkgroups" functionality
-            const allTalkgroupsCheckbox = document.getElementById('purge-tg-all');
-            const individualCheckboxes = document.querySelectorAll('.individual-tg');
-            
-            // When "All Talkgroups" is checked, uncheck individual ones
-            allTalkgroupsCheckbox.addEventListener('change', function() {
-                if (this.checked) {
-                    individualCheckboxes.forEach(cb => cb.checked = false);
-                }
-            });
-            
-            // When individual talkgroup is checked, uncheck "All Talkgroups"
-            individualCheckboxes.forEach(cb => {
-                cb.addEventListener('change', function() {
-                    if (this.checked) {
-                        allTalkgroupsCheckbox.checked = false;
-                    }
-                });
-            });
-        })
-        .catch(error => {
-            console.error('Error loading talkgroups for purge:', error);
-            talkgroupList.innerHTML = '<div class="loading-placeholder error">Error loading talkgroups.</div>';
-        });
-}
-
-function handlePurgeTalkgroupSearch() {
-    const searchInput = document.getElementById('purge-talkgroup-search');
-    const talkgroupList = document.getElementById('purge-talkgroup-list');
-    if (!searchInput || !talkgroupList) return;
-    
-    const searchTerm = searchInput.value.toLowerCase();
-    const talkgroupItems = talkgroupList.querySelectorAll('.purge-talkgroup-item');
-    
-    talkgroupItems.forEach(item => {
-        const label = item.querySelector('label');
-        const text = label.textContent.toLowerCase();
-        item.style.display = text.includes(searchTerm) ? 'block' : 'none';
-    });
-}
-
-function setDefaultPurgeDateTime() {
-    const now = new Date();
-    const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000);
-    
-    // Set default end date/time to now
-    document.getElementById('purge-end-date').value = now.toISOString().split('T')[0];
-    document.getElementById('purge-end-time').value = now.toTimeString().slice(0, 5);
-    
-    // Set default start date/time to 1 hour ago
-    document.getElementById('purge-start-date').value = oneHourAgo.toISOString().split('T')[0];
-    document.getElementById('purge-start-time').value = oneHourAgo.toTimeString().slice(0, 5);
-}
-
-async function executeCallPurge() {
-    console.log('[DEBUG] executeCallPurge started');
-    
-    const selectedTalkgroups = Array.from(document.querySelectorAll('#purge-talkgroup-list input[type="checkbox"]:checked'))
-        .map(cb => cb.dataset.tgId)
-        .filter(id => id !== 'all'); // Filter out the "all" option since backend handles empty array as "all talkgroups"
-    
-    const selectedCategories = [];
-    const categorySelect = document.getElementById('purge-category-select');
-    if (categorySelect && categorySelect.value) {
-        selectedCategories.push(categorySelect.value);
-    }
-    
-    const timeRange = getSelectedTimeRange();
-    
-    console.log('[DEBUG] Selected talkgroups:', selectedTalkgroups);
-    console.log('[DEBUG] Selected categories:', selectedCategories);
-    console.log('[DEBUG] Time range:', timeRange);
-    
-    // Note: Empty selectedCategories means "All Categories" (no filter applied)
-    // This is handled by the backend, so we don't need to validate against empty array
-    
-    if (!timeRange.start || !timeRange.end) {
-        showNotification('Please select a valid time range', 'error');
-        return;
-    }
-    
-    // Convert to Unix timestamps (seconds)
-    const startTime = Math.floor(new Date(timeRange.start).getTime() / 1000);
-    const endTime = Math.floor(new Date(timeRange.end).getTime() / 1000);
-    
-    console.log('[DEBUG] Unix timestamps - start:', startTime, 'end:', endTime);
-    
-    try {
-        // First, get the count of calls that would be affected
-        const countParams = new URLSearchParams();
-        if (selectedTalkgroups.length > 0) {
-            countParams.append('talkgroupIds', selectedTalkgroups.join(','));
-        }
-        if (selectedCategories.length > 0) {
-            countParams.append('categories', selectedCategories.join(','));
-        }
-        countParams.append('timeRangeStart', startTime);
-        countParams.append('timeRangeEnd', endTime);
-        
-        console.log('[DEBUG] Count params:', countParams.toString());
-        
-        const countResponse = await fetch(`/api/calls/purge-count?${countParams.toString()}`, {
-            method: 'GET',
-            headers: {
-                'Content-Type': 'application/json',
-                ...(authEnabled && currentSessionToken ? { 'Authorization': `Bearer ${currentSessionToken}` } : {})
-            }
-        });
-        
-        console.log('[DEBUG] Count response status:', countResponse.status);
-        console.log('[DEBUG] Count response ok:', countResponse.ok);
-        
-        if (!countResponse.ok) {
-            const errorText = await countResponse.text();
-            console.log('[DEBUG] Count response error text:', errorText);
-            throw new Error(`Failed to get call count: ${countResponse.status} ${countResponse.statusText}`);
-        }
-        
-        const contentType = countResponse.headers.get('content-type');
-        console.log('[DEBUG] Count response content-type:', contentType);
-        
-        if (!contentType || !contentType.includes('application/json')) {
-            const responseText = await countResponse.text();
-            console.log('[DEBUG] Count response non-JSON text:', responseText);
-            throw new Error('Invalid response format from server');
-        }
-        
-        const countData = await countResponse.json();
-        console.log('[DEBUG] Count data received:', countData);
-        
-        const callCount = countData.count;
-        console.log('[DEBUG] Call count:', callCount);
-        
-        if (callCount === 0) {
-            showNotification('No calls found matching the selected criteria', 'success');
-            return;
-        }
-        
-        // Show custom confirmation modal
-        const confirmed = await showPurgeConfirmation(callCount);
-        console.log('[DEBUG] User confirmed:', confirmed);
-        
-        if (!confirmed) {
-            console.log('[DEBUG] User cancelled, returning');
-            return;
-        }
-        
-        // Proceed with the purge
-        console.log('[DEBUG] Proceeding with purge...');
-        
-        const purgeResponse = await fetch('/api/calls/purge', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                ...(authEnabled && currentSessionToken ? { 'Authorization': `Bearer ${currentSessionToken}` } : {})
-            },
-            body: JSON.stringify({
-                talkgroupIds: selectedTalkgroups,
-                categories: selectedCategories,
-                timeRangeStart: startTime,
-                timeRangeEnd: endTime
-            })
-        });
-        
-        console.log('[DEBUG] Purge response status:', purgeResponse.status);
-        
-        if (!purgeResponse.ok) {
-            const errorText = await purgeResponse.text();
-            console.log('[DEBUG] Purge response error text:', errorText);
-            throw new Error(`Purge failed: ${purgeResponse.status} ${purgeResponse.statusText}`);
-        }
-        
-        const contentTypePurge = purgeResponse.headers.get('content-type');
-        console.log('[DEBUG] Purge response content-type:', contentTypePurge);
-        
-        if (!contentTypePurge || !contentTypePurge.includes('application/json')) {
-            const responseText = await purgeResponse.text();
-            console.log('[DEBUG] Purge response non-JSON text:', responseText);
-            throw new Error('Invalid response format from server during purge');
-        }
-        
-        const purgeResult = await purgeResponse.json();
-        console.log('[DEBUG] Purge result:', purgeResult);
-        
-        showNotification(`Successfully purged ${callCount} calls from the map`, 'success');
-        
-        // Check if undo is now available
-        checkUndoAvailability();
-        
-        // Close the modal
-        const modal = document.getElementById('call-purge-modal');
-        if (modal) {
-            modal.style.display = 'none';
-        }
-        
-        // Reload the map to reflect changes
-        console.log('[DEBUG] Reloading map...');
-        console.log('[DEBUG] timeRangeHours:', timeRangeHours);
-        console.log('[DEBUG] Calling loadCalls...');
-        loadCalls(timeRangeHours);
-        console.log('[DEBUG] Map reloaded');
-        
-    } catch (error) {
-        console.error('[DEBUG] Error during purge process:', error);
-        showNotification(`Error during purge process: ${error.message}`, 'error');
-    }
-}
-
-// Show custom confirmation modal for purge operations
-function showPurgeConfirmation(callCount) {
-    return new Promise((resolve) => {
-        const modal = document.getElementById('purge-confirmation-modal');
-        const message = document.getElementById('purge-confirmation-message');
-        const confirmBtn = document.getElementById('purge-confirm-yes');
-        const cancelBtn = document.getElementById('purge-confirm-no');
-        
-        if (!modal || !message || !confirmBtn || !cancelBtn) {
-            console.error('[DEBUG] Confirmation modal elements not found');
-            resolve(false);
-            return;
-        }
-        
-        // Set the message
-        message.textContent = `This will purge ${callCount} call${callCount !== 1 ? 's' : ''} from the map. Are you sure you want to continue?`;
-        
-        // Show the modal
-        modal.style.display = 'block';
-        
-        // Set up event listeners
-        const handleConfirm = () => {
-            modal.style.display = 'none';
-            cleanup();
-            resolve(true);
-        };
-        
-        const handleCancel = () => {
-            modal.style.display = 'none';
-            cleanup();
-            resolve(false);
-        };
-        
-        const handleModalClick = (e) => {
-            if (e.target === modal) {
-                handleCancel();
-            }
-        };
-        
-        const cleanup = () => {
-            confirmBtn.removeEventListener('click', handleConfirm);
-            cancelBtn.removeEventListener('click', handleCancel);
-            modal.removeEventListener('click', handleModalClick);
-        };
-        
-        confirmBtn.addEventListener('click', handleConfirm);
-        cancelBtn.addEventListener('click', handleCancel);
-        modal.addEventListener('click', handleModalClick);
-    });
-}
-
-function resetPurgeButton() {
-    const confirmBtn = document.getElementById('purge-confirm-btn');
-    if (confirmBtn) {
-        confirmBtn.disabled = false;
-        confirmBtn.textContent = 'Purge Calls';
-    }
-}
-
-// Check if undo is available for the last purge operation
-async function checkUndoAvailability() {
-    const undoBtn = document.getElementById('undo-last-purge-btn');
-    if (!undoBtn) return;
-    
-    try {
-        const response = await fetch('/api/calls/can-undo-purge', {
-            headers: {
-                'Content-Type': 'application/json',
-                ...(authEnabled && currentSessionToken ? { 'Authorization': `Bearer ${currentSessionToken}` } : {})
-            }
-        });
-        
-        if (response.ok) {
-            const data = await response.json();
-            if (data.canUndo) {
-                undoBtn.style.display = 'inline-block';
-                undoBtn.disabled = false;
-                undoBtn.title = data.message;
-            } else {
-                undoBtn.style.display = 'none';
-            }
-        } else {
-            undoBtn.style.display = 'none';
-        }
-    } catch (error) {
-        console.error('Error checking undo availability:', error);
-        undoBtn.style.display = 'none';
-    }
-}
-
-// Undo the last purge operation
-async function undoLastPurge() {
-    const undoBtn = document.getElementById('undo-last-purge-btn');
-    if (!undoBtn) return;
-    
-    // Disable button during operation
-    undoBtn.disabled = true;
-    undoBtn.textContent = 'Undoing...';
-    
-    try {
-        const response = await fetch('/api/calls/undo-last-purge', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                ...(authEnabled && currentSessionToken ? { 'Authorization': `Bearer ${currentSessionToken}` } : {})
-            }
-        });
-        
-        if (response.ok) {
-            const data = await response.json();
-            showNotification(data.message, 'success');
-            
-            // Hide the undo button
-            undoBtn.style.display = 'none';
-            
-            // Reload the map to show restored calls
-            loadCalls(timeRangeHours);
-        } else {
-            const errorData = await response.json();
-            showNotification(`Error: ${errorData.error}`, 'error');
-        }
-    } catch (error) {
-        console.error('Error undoing purge:', error);
-        showNotification('Error undoing purge operation', 'error');
-    } finally {
-        // Re-enable button
-        undoBtn.disabled = false;
-        undoBtn.textContent = 'Undo Last Purge';
-    }
-}
-
-function reloadMapAfterPurge() {
-    // Clear existing markers
-    Object.values(allMarkers).forEach(({ marker }) => {
-        if (marker && map.hasLayer(marker)) {
-            map.removeLayer(marker);
-        }
-    });
-    
-    // Clear marker groups
-    if (markerGroups) {
-        map.removeLayer(markerGroups);
-        markerGroups = L.layerGroup();
-        map.addLayer(markerGroups);
-    }
-    
-    // Reset marker storage
-    allMarkers = {};
-    
-    // Reload calls with current time range
-    loadCalls(timeRangeHours);
-}
-
-function getSelectedTimeRange() {
-    if (document.getElementById('purge-custom-time-toggle').checked) {
-        // Custom time range
-        const startDate = document.getElementById('purge-start-date').value;
-        const startTime = document.getElementById('purge-start-time').value;
-        const endDate = document.getElementById('purge-end-date').value;
-        const endTime = document.getElementById('purge-end-time').value;
-        
-        if (!startDate || !startTime || !endDate || !endTime) {
-            return null;
-        }
-        
-        return {
-            start: `${startDate}T${startTime}:00`,
-            end: `${endDate}T${endTime}:00`
-        };
-    } else {
-        // Preset time range
-        const activePreset = document.querySelector('.time-preset-btn.active');
-        if (!activePreset) {
-            return null;
-        }
-        
-        const hours = parseInt(activePreset.dataset.hours);
-        const endTime = new Date();
-        const startTime = new Date(endTime.getTime() - hours * 60 * 60 * 1000);
-        
-        return {
-            start: startTime.toISOString(),
-            end: endTime.toISOString()
-        };
-    }
-}
 
 

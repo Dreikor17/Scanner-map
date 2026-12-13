@@ -83,24 +83,6 @@ const apiLimiter = rateLimit({
   message: { error: 'Too many requests, please slow down.' },
 });
 
-/** Stricter limiter for auth/login attempts. */
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 30,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many authentication attempts, try again later.' },
-});
-
-/** Limiter for the radio call-upload endpoint (high but bounded). */
-const uploadLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 1200,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: 'Upload rate limit exceeded',
-});
-
 /**
  * Apply baseline hardening to an Express app.
  * Call early, before routes.
@@ -116,6 +98,4 @@ module.exports = {
   applyBaseSecurity,
   buildHelmet,
   apiLimiter,
-  authLimiter,
-  uploadLimiter,
 };
