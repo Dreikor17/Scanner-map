@@ -516,6 +516,10 @@ body, html {
     transition: left 0.3s ease-in-out;
     display: flex; /* Use flexbox for vertical centering */
     align-items: center; /* Vertically center content */
+    /* iPhones enlarge a long one-line text by themselves, and its line with it.
+       Keep the size the rules below give it. */
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
  }
 
  .ticker-wrap {
@@ -2945,8 +2949,11 @@ place-autocomplete-element::part(icon) {
    map stops at the panel and the live feed box sits right above it. */
 @media screen and (max-width: 768px) {
     #summary-bar { height: 36px; }
-    .ticker-wrap { height: 36px; }
-    .ticker-item { font-size: 14px; line-height: 36px; padding: 0 12px; }
+    /* The row of text is centred as a whole, so it stays in the middle of the
+       bar whatever height its line turns out to be. */
+    .ticker-wrap { height: 36px; display: flex; align-items: center; }
+    .ticker { flex: none; }
+    .ticker-item { font-size: 20px; line-height: 36px; padding: 0 12px; }
     #map {
         height: calc(100vh - var(--panel-h, 180px));
         height: calc(100dvh - var(--panel-h, 180px));
