@@ -16,6 +16,10 @@ body, html {
     background-color: var(--background-color);
     color: var(--text-color);
     overflow: hidden; /* Prevent page scrolling */
+    /* iPhones enlarge some text on their own, not on every load (the summary
+       bar changed size between refreshes). The page sets its own phone sizes. */
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
 }
 
 #map {
@@ -3014,11 +3018,11 @@ place-autocomplete-element::part(icon) {
    map stops at the panel and the live feed box sits right above it. */
 @media screen and (max-width: 768px) {
     #summary-bar { height: 36px; }
-    /* The row of text is centred as a whole, so it stays in the middle of the
-       bar whatever height its line turns out to be. */
+    /* Each copy of the text is centred in the bar on its own (flex rows, not
+       lines of text), so it stays in the middle at whatever size it is drawn. */
     .ticker-wrap { height: 36px; display: flex; align-items: center; }
-    .ticker { flex: none; }
-    .ticker-item { font-size: 20px; line-height: 36px; padding: 0 12px; }
+    .ticker { display: flex; align-items: center; flex: none; height: 100%; }
+    .ticker-item { display: block; flex: none; font-size: 20px; line-height: 1.2; padding: 0 12px; }
     #map {
         height: calc(100vh - var(--panel-h, 180px));
         height: calc(100dvh - var(--panel-h, 180px));
