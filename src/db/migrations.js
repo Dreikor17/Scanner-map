@@ -105,8 +105,10 @@ function runMigrations(db) {
                   addColumnIfMissing(db, 'transcriptions', 'page_tones', 'TEXT', () => {
                     addIncidentLinks(db, () => {
                       migrateTalkGroupsToComposite(db, () => {
-                        log.info('migrations complete (indexes + storage + multi-system + incidents ensured)');
-                        resolve();
+                        addCallProgress(db, () => {
+                          log.info('migrations complete (indexes + storage + multi-system + incidents ensured)');
+                          resolve();
+                        });
                       });
                     });
                   });
@@ -142,6 +144,26 @@ function addColumnIfMissing(db, table, column, type, cb) {
         log.info(`added column ${table}.${column}`);
       }
       cb();
+    });
+  });
+}
+
+/**
+ * unfinished: 1 while a call's text and address are still being worked out,
+ * NULL once they are settled (and on every older row). A call that a restart
+ * cut off is found by it and finished at the next start. The partial index
+ * holds only those few rows.
+ * heard_address: the address the AI heard when the lookup could not place it.
+ */
+function addCallProgress(db, cb) {
+  addColumnIfMissing(db, 'transcriptions', 'unfinished', 'INTEGER', () => {
+    addColumnIfMissing(db, 'transcriptions', 'heard_address', 'TEXT', () => {
+      // An error (no transcriptions table yet on a new install) is retried on the next start.
+      db.run(
+        `CREATE INDEX IF NOT EXISTS idx_transcriptions_unfinished
+           ON transcriptions(id) WHERE unfinished = 1`,
+        () => cb()
+      );
     });
   });
 }

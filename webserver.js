@@ -111,6 +111,16 @@ app.use((req, res, next) => {
       clearSignedOut(res); // nothing remembered: the login asked for next is a fresh sign-in
     }
   }
+  // Too many wrong logins from this address (see "Limit on password guesses").
+  const basicLogin = String(req.headers.authorization || '').startsWith('Basic ') ? req.headers.authorization : null;
+  const refusedFor = accountsEnabled ? loginRefusedFor(req.ip, basicLogin) : 0;
+  if (refusedFor) {
+    if (needsLogin) {
+      res.set('Retry-After', String(refusedFor));
+      return res.status(429).send(`Too many wrong sign-in attempts from this address. Try again in ${Math.ceil(refusedFor / 60)} min.`);
+    }
+    delete req.headers.authorization; // public map: a visitor, and nothing further down checks the guess
+  }
   if (needsLogin) return basicAuth(req, res, next);
   return optionalAuth(req, res, next);
 });
@@ -324,29 +334,116 @@ function dbRunP(sql, params = []) {
   return new Promise((resolve, reject) => db.run(sql, params, (e) => (e ? reject(e) : resolve())));
 }
 
+// --- Limit on password guesses ---
+// One address may try 30 different wrong logins in 15 minutes. After that a
+// login from it is refused until its oldest wrong one is 15 minutes old.
+//  - Different logins are counted, not requests: a browser that keeps sending
+//    one old password never locks itself out.
+//  - A login that was right before from the same address is always checked, so
+//    someone guessing from a shared address cannot lock out the people already
+//    signed in there. (Only from the same address: anywhere else, a refusal
+//    must not tell a guesser whether the guess was right.)
+const GUESS_LIMIT = 30;
+const GUESS_WINDOW_MS = 15 * 60 * 1000;
+const wrongLogins = new Map();  // address -> Map(login hash -> when it was first wrong)
+const provenLogins = new Map(); // "address|login hash" -> when it was last right there
+const loginHash = (authHeader) => crypto.createHash('sha256').update(String(authHeader)).digest('hex');
+
+// IPv4 as it is. IPv6 by its /64: one home or host usually holds a whole /64,
+// so its addresses count as one.
+function addressKey(ip) {
+  let a = String(ip || '').toLowerCase();
+  const zone = a.indexOf('%');
+  if (zone >= 0) a = a.slice(0, zone);
+  if (a.startsWith('::ffff:') && a.includes('.')) return a.slice(7);
+  if (!a.includes(':')) return a;
+  let groups = a.split(':');
+  if (a.includes('::')) {
+    const [head, tail] = a.split('::');
+    const h = head ? head.split(':') : [];
+    const t = tail ? tail.split(':') : [];
+    groups = [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t];
+  }
+  return `${groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, '')).join(':')}::/64`;
+}
+
+// The wrong logins this address still has on its count (old ones are dropped).
+function recentWrongLogins(who, now) {
+  const seen = wrongLogins.get(who);
+  if (!seen) return null;
+  for (const [hash, when] of seen) if (now - when > GUESS_WINDOW_MS) seen.delete(hash);
+  if (!seen.size) { wrongLogins.delete(who); return null; }
+  return seen;
+}
+
+function noteWrongLogin(ip, authHeader) {
+  if (!ip) return;
+  const who = addressKey(ip);
+  const now = Date.now();
+  let seen = recentWrongLogins(who, now);
+  if (!seen) {
+    if (wrongLogins.size >= 20000) wrongLogins.clear(); // never grows without limit
+    seen = new Map();
+    wrongLogins.set(who, seen);
+  }
+  const hash = loginHash(authHeader);
+  if (!seen.has(hash) && seen.size < GUESS_LIMIT) seen.set(hash, now);
+}
+
+// Seconds until this address may try this login; 0 when it may now.
+function loginRefusedFor(ip, authHeader) {
+  if (!ip || !authHeader) return 0;
+  const now = Date.now();
+  const seen = recentWrongLogins(addressKey(ip), now);
+  if (!seen || seen.size < GUESS_LIMIT) return 0;
+  if (provenLogins.has(`${addressKey(ip)}|${loginHash(authHeader)}`)) return 0;
+  const oldest = Math.min(...seen.values());
+  return Math.max(1, Math.ceil((oldest + GUESS_WINDOW_MS - now) / 1000));
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const who of [...wrongLogins.keys()]) recentWrongLogins(who, now);
+}, 5 * 60 * 1000).unref();
+
 // "Basic user:pass" -> { id, username } when it matches the users table, else
 // null. A verified header is remembered for a minute (by its hash) so the map's
 // many requests don't each pay for the password hash.
 const basicCache = new Map();
-async function verifyBasic(authHeader) {
+// ip: the address the login came from, where the caller knows it. A wrong login
+// is then counted against that address.
+async function verifyBasic(authHeader, ip) {
   const now = Date.now();
-  const key = crypto.createHash('sha256').update(String(authHeader)).digest('hex');
+  const key = loginHash(authHeader);
+  const provenKey = ip ? `${addressKey(ip)}|${key}` : null;
+  const right = (user) => {
+    if (provenKey) {
+      if (provenLogins.size > 1000) provenLogins.clear();
+      provenLogins.set(provenKey, now);
+    }
+    return user;
+  };
   const hit = basicCache.get(key);
-  if (hit && hit.until > now) return hit.user;
+  if (hit && hit.until > now) return right(hit.user);
+  const wrong = () => {
+    if (provenKey) provenLogins.delete(provenKey);
+    noteWrongLogin(ip, authHeader);
+    return null;
+  };
   const decoded = Buffer.from(String(authHeader).slice(6).trim(), 'base64').toString('utf8');
   const i = decoded.indexOf(':');
-  if (i < 1) return null;
+  if (i < 1) return wrong();
   const username = decoded.slice(0, i);
   const password = decoded.slice(i + 1);
   const row = await dbGetP('SELECT id, username, password_hash, salt FROM users WHERE username = ?', [username]);
-  if (!row) return null;
+  if (!row) return wrong();
   const a = Buffer.from(hashPassword(password, row.salt), 'hex');
   const b = Buffer.from(String(row.password_hash), 'hex');
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return wrong();
   const user = { id: row.id, username: row.username };
   if (basicCache.size > 500) basicCache.clear();
   basicCache.set(key, { user, until: now + 60 * 1000 });
-  return user;
+  return right(user);
 }
 
 // One session per browser: reuse this user's live session from the same address
@@ -619,7 +716,7 @@ const basicAuth = async (req, res, next) => {
     // Basic auth (the browser's login prompt): check the users table, then
     // reuse this browser's session rather than creating one per request.
     if (authHeader.startsWith('Basic ')) {
-      const user = await verifyBasic(authHeader);
+      const user = await verifyBasic(authHeader, req.ip);
       if (!user) {
         res.set('WWW-Authenticate', 'Basic realm="Scanner Map", charset="UTF-8"');
         return res.status(401).send('Invalid credentials.');
@@ -642,7 +739,7 @@ const optionalAuth = async (req, res, next) => {
   const authHeader = req.headers['authorization'] || '';
   if (accountsEnabled && authHeader.startsWith('Basic ')) {
     try {
-      const user = await verifyBasic(authHeader);
+      const user = await verifyBasic(authHeader, req.ip);
       if (user) {
         req.user = user;
         req.session = await sessionFor(user, req);
@@ -676,7 +773,7 @@ const adminAuth = async (req, res, next) => {
 
   // Fall back to Basic admin:password (for scripts / curl).
   if (authHeader.startsWith('Basic ')) {
-    const user = await verifyBasic(authHeader).catch(() => null);
+    const user = await verifyBasic(authHeader, req.ip).catch(() => null);
     if (user && user.username === 'admin') return next();
     return res.status(401).send('Invalid admin credentials.');
   }
@@ -1069,7 +1166,8 @@ function tgResolved(col) {
 
 // API Routes for call data
 app.get('/api/calls', (req, res) => {
-  const hours = parseInt(req.query.hours) || 12;
+  // 1 hour to 31 days (the search allows the same; the page asks for a week at most).
+  const hours = Math.min(Math.max(parseInt(req.query.hours, 10) || 12, 1), 24 * 31);
   // Convert hours to a Unix timestamp (seconds) for the WHERE clause
   const sinceTimestampUnix = Math.floor((Date.now() - hours * 60 * 60 * 1000) / 1000);
 
@@ -1290,8 +1388,8 @@ app.get('/api/additional-transcriptions/:callId', (req, res) => {
 app.get('/api/talkgroup/:talkgroupId/calls', (req, res) => {
   const talkgroupId = parseInt(req.params.talkgroupId, 10);
   const sinceId = parseInt(req.query.sinceId, 10) || 0; // For polling
-  const limit = parseInt(req.query.limit, 10) || 30; // Default limit 30
-  const offset = parseInt(req.query.offset, 10) || 0; // Default offset 0
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 100); // Default 30 (what the page asks for), 100 at most
+  const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0); // Default offset 0
 
   if (isNaN(talkgroupId)) {
     return res.status(400).json({ error: 'Invalid talkgroup ID' });
@@ -1301,7 +1399,7 @@ app.get('/api/talkgroup/:talkgroupId/calls', (req, res) => {
   const params = [];
 
   if (sinceId > 0) {
-    // Polling request: Get calls strictly newer than the last known ID (limit doesn't apply here)
+    // Polling request: Get calls strictly newer than the last known ID (200 at a time)
     console.log(`Polling calls for talkgroup ${talkgroupId} since ID: ${sinceId}`);
     query = `
       SELECT t.id, t.transcription, t.page_tones, t.timestamp, ${tgResolved('alpha_tag')} AS talk_group_name
@@ -1309,6 +1407,7 @@ app.get('/api/talkgroup/:talkgroupId/calls', (req, res) => {
       WHERE t.talk_group_id = ? AND t.id > ?
         AND t.transcription IS NOT NULL
       ORDER BY t.id ASC -- Fetch oldest first when polling since ID 
+      LIMIT 200 -- the page polls again from the newest one it has
     `;
     params.push(talkgroupId, sinceId);
   } else {
@@ -1380,7 +1479,13 @@ io.use(async (socket, next) => {
     const token = (socket.handshake.auth && socket.handshake.auth.token) ||
       (h.startsWith('Bearer ') ? h.slice(7) : null);
     if (token && await validateSession(token)) return next();
-    if (h.startsWith('Basic ') && await verifyBasic(h)) return next();
+    if (h.startsWith('Basic ')) {
+      // The address as Express sees it behind the one trusted proxy.
+      const forwarded = String(socket.handshake.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
+      const ip = forwarded.length ? forwarded[forwarded.length - 1] : socket.handshake.address;
+      if (loginRefusedFor(ip, h)) return next(new Error('Too many wrong sign-in attempts'));
+      if (await verifyBasic(h, ip)) return next();
+    }
   } catch (_) { /* fall through */ }
   next(new Error('Authentication required'));
 });
@@ -1487,26 +1592,36 @@ async function checkForNewCalls() {
   }
 }
 
+// Calls the Live Feed has seen but not sent yet, because their text was not
+// ready: id -> when first seen. They are asked for again on every poll. (They
+// used to be skipped for good as soon as a later call was sent.)
+const heldLiveFeedCalls = new Map();
+
 // Polling function specifically for the LIVE FEED (no location check)
 function checkForLiveFeedCalls() {
+  const heldIds = [...heldLiveFeedCalls.keys()];
   db.all(
     `
     SELECT t.id, t.talk_group_id, t.transcription, t.page_tones, t.timestamp,
            t.audio_file_path, -- Added audio_file_path for potential use
            ${tgResolved('alpha_tag')} AS talk_group_name
     FROM transcriptions t
-    WHERE t.id > ? 
+    WHERE t.id > ? ${heldIds.length ? `OR t.id IN (${heldIds.map(() => '?').join(',')})` : ''}
     ORDER BY t.id ASC
-    LIMIT 10 -- Limit to prevent flooding
+    LIMIT ${10 + heldIds.length} -- Limit to prevent flooding
     `,
-    [lastLiveFeedCallId],
+    [lastLiveFeedCallId, ...heldIds],
     (err, rows) => {
       if (err) {
         console.error('Error checking for live feed calls:', err.message);
         return;
       }
       
-      let highestEmittedId = lastLiveFeedCallId; // Track the highest ID we ACTUALLY emit
+      let highestSeenId = lastLiveFeedCallId; // Everything up to here is either sent or held
+      const now = Date.now();
+      // A held call that is gone from the database is forgotten.
+      const returned = new Set((rows || []).map((row) => row.id));
+      heldIds.forEach((id) => { if (!returned.has(id)) heldLiveFeedCalls.delete(id); });
 
       if (rows && rows.length > 0) {
           rows.forEach(row => {
@@ -1528,8 +1643,10 @@ function checkForLiveFeedCalls() {
               } else {
                    // No transcription yet, check age
                    // row.timestamp is Unix seconds, multiply by 1000 for JS Date
-                  const callAgeMs = Date.now() - (row.timestamp * 1000);
-                  if (callAgeMs > 10000) { // 10 second timeout
+                  const callAgeMs = now - (row.timestamp * 1000);
+                  // Also by our own clock, in case the recorder's clock is ahead.
+                  const heldMs = heldLiveFeedCalls.has(row.id) ? now - heldLiveFeedCalls.get(row.id) : 0;
+                  if (callAgeMs > 10000 || heldMs > 10000) { // 10 second timeout
                       // Timeout exceeded, emit with placeholder
                       // Create a new object for the row with placeholder to avoid modifying original row in loop
                       // const rowWithPlaceholder = { ...row, transcription: "[Transcription Pending...]" };
@@ -1546,16 +1663,18 @@ function checkForLiveFeedCalls() {
               // Emit only if decided
               if (shouldEmit) {
                  io.emit('liveFeedUpdate', row); // row.timestamp is already Unix seconds
-                 // Update highestEmittedId only when we actually emit
-                 if (row.id > highestEmittedId) {
-                    highestEmittedId = row.id;
-                 }
+                 heldLiveFeedCalls.delete(row.id);
+              } else if (!heldLiveFeedCalls.has(row.id)) {
+                 heldLiveFeedCalls.set(row.id, now); // sent on a later poll
+              }
+              if (row.id > highestSeenId) {
+                 highestSeenId = row.id;
               }
           });
 
-          // Update state variable *after* processing batch using the highest EMITTED ID
-          if (highestEmittedId > lastLiveFeedCallId) {
-              lastLiveFeedCallId = highestEmittedId;
+          // Move on past everything seen: what was not sent is in heldLiveFeedCalls.
+          if (highestSeenId > lastLiveFeedCallId) {
+              lastLiveFeedCallId = highestSeenId;
           }
       }
     }

@@ -21,6 +21,9 @@
     if (html != null) n.innerHTML = html;
     return n;
   };
+  // el() writes its third argument as HTML: text that comes from calls,
+  // recorders or other servers goes through esc() first.
+  const esc = (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
   function toast(msg, type = '') {
     const t = $('#toast');
@@ -157,7 +160,7 @@
     };
     const loadSystems = () => api('/api/setup/talkgroup-systems').then((d) => {
       systemSel.innerHTML = ''; systemSel.appendChild(el('option', { value: '' }, 'All systems'));
-      (d.systems || []).forEach((s) => systemSel.appendChild(el('option', { value: s.system }, `${s.system || '(single system)'} — ${s.count}`)));
+      (d.systems || []).forEach((s) => systemSel.appendChild(el('option', { value: s.system }, `${esc(s.system || '(single system)')} — ${s.count}`)));
     });
     let t = null;
     searchInput.addEventListener('input', () => { clearTimeout(t); t = setTimeout(load, 250); });
@@ -308,14 +311,14 @@
           searchResults.innerHTML = '<div class="hint">Searching…</div>';
           try {
             const r = await api('/api/setup/geocode-search?q=' + encodeURIComponent(q));
-            if (!r.ok || !r.results.length) { searchResults.innerHTML = `<div class="hint">No matches${r.error ? ' (' + r.error + ')' : ''}. Try adding the state/country.</div>`; return; }
+            if (!r.ok || !r.results.length) { searchResults.innerHTML = `<div class="hint">No matches${r.error ? ' (' + esc(r.error) + ')' : ''}. Try adding the state/country.</div>`; return; }
             searchResults.innerHTML = '';
             r.results.forEach((res) => {
-              const item = el('button', { class: 'geo-result', type: 'button' }, res.label);
+              const item = el('button', { class: 'geo-result', type: 'button' }, esc(res.label));
               item.addEventListener('click', () => { applyResult(res); renderStep(); toast('Location set', 'ok'); });
               searchResults.appendChild(item);
             });
-          } catch (e) { searchResults.innerHTML = `<div class="hint">✗ ${e.message}</div>`; }
+          } catch (e) { searchResults.innerHTML = `<div class="hint">✗ ${esc(e.message)}</div>`; }
         };
         searchBtn.addEventListener('click', doSearch);
         searchInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doSearch(); } });
@@ -707,7 +710,7 @@
           systemSel.innerHTML = '';
           systemSel.appendChild(el('option', { value: '' }, 'All systems'));
           const systems = d.systems || [];
-          systems.forEach((s) => systemSel.appendChild(el('option', { value: s.system }, `${s.system || '(single system)'} — ${s.count}`)));
+          systems.forEach((s) => systemSel.appendChild(el('option', { value: s.system }, `${esc(s.system || '(single system)')} — ${s.count}`)));
           systemSel.value = cur;
           // Overview line under the upload control
           if (systems.length) {
@@ -1007,10 +1010,11 @@
         list.innerHTML = '';
         calls.forEach((call) => {
           const card = el('div', { class: 'apikey-card', style: 'margin:0 0 10px' });
-          card.appendChild(el('div', { class: 'apikey-title' }, `${(call.talk_group_name || ('TG ' + call.talk_group_id))}${call.system ? ' [' + call.system + ']' : ''}`));
+          card.appendChild(el('div', { class: 'apikey-title' }, esc(`${(call.talk_group_name || ('TG ' + call.talk_group_id))}${call.system ? ' [' + call.system + ']' : ''}`)));
           card.appendChild(el('div', { class: 'apikey-desc' }, String(call.transcription || '').replace(/</g, '&lt;')));
           const row = el('div', { class: 'apikey-row' });
-          const addr = el('input', { type: 'text', placeholder: 'Address or "lat, lon"', value: call.address || '' });
+          // Filled in with what the AI heard when the lookup could not place it.
+          const addr = el('input', { type: 'text', placeholder: 'Address or "lat, lon"', value: call.address || call.heard_address || '' });
           const geoBtn = el('button', { class: 'btn btn-sm', type: 'button' }, 'Find');
           const saveBtn = el('button', { class: 'btn btn-sm btn-primary', type: 'button' }, 'Save');
           const coord = el('span', { class: 'hint', style: 'margin-left:8px' }, '');
@@ -1173,7 +1177,7 @@
 
       const load = async () => {
         const r = await adminFetch('/api/users');
-        if (!r.ok) { list.innerHTML = `<div class="hint">${(r.data && r.data.error) || 'Could not load users.'}</div>`; return; }
+        if (!r.ok) { list.innerHTML = `<div class="hint">${esc((r.data && r.data.error) || 'Could not load users.')}</div>`; return; }
         const users = Array.isArray(r.data) ? r.data : [];
         if (!users.length) { list.innerHTML = '<div class="hint">No users yet.</div>'; return; }
         const table = el('table');
@@ -1221,7 +1225,7 @@
       c.appendChild(list);
       const load = async () => {
         const r = await adminFetch('/api/sessions');
-        if (!r.ok) { list.innerHTML = `<div class="hint">${(r.data && r.data.error) || 'Could not load sessions.'}</div>`; return; }
+        if (!r.ok) { list.innerHTML = `<div class="hint">${esc((r.data && r.data.error) || 'Could not load sessions.')}</div>`; return; }
         const sessions = Array.isArray(r.data) ? r.data : [];
         if (!sessions.length) { list.innerHTML = '<div class="hint">No active sessions.</div>'; return; }
         const table = el('table');
@@ -1232,7 +1236,7 @@
           tr.appendChild(el('td', {}, String(s.username || '—').replace(/</g, '&lt;')));
           tr.appendChild(el('td', {}, s.created_at ? new Date(s.created_at).toLocaleString() : '—'));
           tr.appendChild(el('td', {}, s.expires_at ? new Date(s.expires_at).toLocaleString() : '—'));
-          tr.appendChild(el('td', {}, `${String(s.user_agent || 'Unknown').slice(0, 40).replace(/</g, '&lt;')}<br><small>${s.ip_address || ''}</small>`));
+          tr.appendChild(el('td', {}, `${String(s.user_agent || 'Unknown').slice(0, 40).replace(/</g, '&lt;')}<br><small>${esc(s.ip_address || '')}</small>`));
           const td = el('td');
           const del = el('button', { class: 'btn btn-sm btn-danger', type: 'button' }, 'Terminate');
           del.addEventListener('click', async () => {

@@ -383,7 +383,12 @@
 
     <div class="center-controls">
       <div class="search-heatmap-container">
-        <input type="text" id="search-input" placeholder="Search Calls..." />
+        <div class="search-box">
+          <input type="text" id="search-input" placeholder="Search Calls..." />
+          <button type="button" id="search-clear" aria-label="Clear search" title="Clear search" hidden>
+            <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true" focusable="false"><path d="M2 2l8 8M10 2l-8 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" /></svg>
+          </button>
+        </div>
         <div class="heatmap-controls">
           <label for="enable-heatmap">
             <input type="checkbox" id="enable-heatmap" />

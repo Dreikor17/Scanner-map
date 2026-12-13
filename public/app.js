@@ -489,7 +489,7 @@ function initCategorySidebar() {
     categoryItem.className = 'category-item';
     categoryItem.dataset.category = category;
     categoryItem.innerHTML = `
-      <div class="category-name">${category}</div>
+      <div class="category-name">${escapeText(category)}</div>
       <div class="category-count">${categoryCounts[category]}</div>
     `;
 
@@ -604,7 +604,7 @@ function updateCategoryCounts() {
         categoryItem.className = 'category-item';
         categoryItem.dataset.category = catInfo.name;
         categoryItem.innerHTML = `
-            <div class="category-name">${catInfo.name}</div>
+            <div class="category-name">${escapeText(catInfo.name)}</div>
             <div class="category-count">${catInfo.count}</div>
         `;
 
@@ -951,7 +951,7 @@ function initMap() {
 
     setupEventListeners();
     L.control.scale().addTo(map);
-    loadCalls(timeRangeHours);
+    // The calls are loaded once, by initializeApp.
 
     map.on('zoomend', function() {
         console.log('Current zoom level:', map.getZoom());
@@ -1004,7 +1004,7 @@ function toggleMapMode() {
 
 // Setup Calls and Socket.IO Updates
 function setupCallsAndUpdates() {
-    loadCalls(timeRangeHours);
+    // The calls are loaded once, by initializeApp.
     initializeSocketIO();
 }
 
@@ -1045,7 +1045,55 @@ function initializeSocketIO() {
 // Handle Reconnect Event
 function handleReconnect() {
     console.log('Reconnected to Socket.IO server.');
-    // If there were any actions to re-establish after reconnect, handle them here
+    // New calls are only announced while connected: fetch what was missed.
+    catchUpCalls();
+}
+
+// Adds the calls the page missed while its connection was down. Only what is
+// not on the map yet is added, quietly: nothing is cleared, the map does not
+// move, and there is no banner or sound for calls that are no longer new.
+let catchingUp = false;
+function catchUpCalls() {
+    if (catchingUp) return;
+    catchingUp = true;
+    fetch(`/api/calls?hours=${timeRangeHours}`)
+        .then(response => response.json())
+        .then(calls => {
+            if (!Array.isArray(calls)) return;
+            const known = call => markers[call.id] || callAnchors[call.id];
+            const oldestFirst = (a, b) => a.timestamp - b.timestamp || a.id - b.id;
+            let added = 0;
+            // Calls with a place first: a unit's follow-up needs its incident's marker.
+            calls.filter(call => !known(call) && !isFollowUp(call) && isValidCall(call)).sort(oldestFirst).forEach(call => {
+                const anchorId = call.incident_id != null ? incidentAnchors[call.incident_id] : undefined;
+                if (anchorId !== undefined && markers[anchorId] && allMarkers[anchorId]) {
+                    if (!addCallToIncident(anchorId, call)) return;
+                    // Back on the map if the time filter had dropped it.
+                    const entry = allMarkers[anchorId];
+                    if (!entry.visible && markerMatchesFilters(entry)) {
+                        markerGroups.addLayer(markers[anchorId]);
+                        entry.visible = true;
+                    }
+                } else {
+                    if (!addMarker(call)) return;
+                    // A search or category filter is on and this call is not part of it.
+                    if (!markerMatchesFilters(allMarkers[call.id])) {
+                        markerGroups.removeLayer(markers[call.id]);
+                        allMarkers[call.id].visible = false;
+                    }
+                }
+                added++;
+            });
+            calls.filter(call => !known(call) && isFollowUp(call)).sort(oldestFirst).forEach(call => {
+                const anchorId = incidentAnchors[call.incident_id];
+                if (anchorId !== undefined && markers[anchorId] && addCallToIncident(anchorId, call)) added++;
+            });
+            if (!added) return;
+            console.log(`Added ${added} call(s) that came in while the page was disconnected.`);
+            updateCategoryCounts();
+        })
+        .catch(error => console.error('Error fetching the calls missed while disconnected:', error))
+        .then(() => { catchingUp = false; });
 }
 
 // Handle New Call Event
@@ -1171,7 +1219,7 @@ function addCallToIncident(anchorId, call) {
         : 'Linked because it comes from the radio of a unit on this incident';
     item.innerHTML = `
         <div class="incident-call-head">
-            <b>${call.talk_group_name || 'Unknown Talk Group'}${followUp ? ` <span class="incident-call-tag" title="${why}">unit</span>` : ''}</b>
+            <b>${escapeText(call.talk_group_name || 'Unknown Talk Group')}${followUp ? ` <span class="incident-call-tag" title="${why}">unit</span>` : ''}</b>
             <small class="incident-call-time" title="${formatTimestamp(call.timestamp)}">${clockTime(call.timestamp)}</small>
         </div>
         <div class="incident-call-body">
@@ -1445,11 +1493,11 @@ function addMarker(call, isNew = false) {
         let mainContentHTML = '';
         
         // Add talk group name
-        mainContentHTML += `<b>${call.talk_group_name || 'Unknown Talk Group'}</b>`;
+        mainContentHTML += `<b>${escapeText(call.talk_group_name || 'Unknown Talk Group')}</b>`;
         
         // Add category with blue theme styling if it exists
         if (call.category) {
-            mainContentHTML += `<span class="category-badge">${call.category}</span>`; // Use class for styling
+            mainContentHTML += `<span class="category-badge">${escapeText(call.category)}</span>`; // Use class for styling
         }
         
         // Add transcription and audio controls
@@ -1459,10 +1507,10 @@ function addMarker(call, isNew = false) {
                 <button class="play-pause" data-call-id="${call.id}" aria-label="Play audio for call ${call.id}">Play</button>
                 <!-- NEW: Live Feed Toggle Checkbox -->
                 <div class="popup-live-feed-control">
-                    <input type="checkbox" id="popup-live-feed-toggle-${call.id}" class="popup-live-feed-toggle" data-tg-id="${call.talk_group_id}">
+                    <input type="checkbox" id="popup-live-feed-toggle-${call.id}" class="popup-live-feed-toggle" data-tg-id="${escapeText(call.talk_group_id)}">
                     <label for="popup-live-feed-toggle-${call.id}">Add to Live Feed</label> <!-- Changed Label Text -->
                 </div>
-                <button class="talkgroup-history-btn" data-talkgroup-id="${call.talk_group_id}" data-call-id="${call.id}" data-talkgroup-name="${call.talk_group_name || 'Unknown Talk Group'}">More Info</button>
+                <button class="talkgroup-history-btn" data-talkgroup-id="${escapeText(call.talk_group_id)}" data-call-id="${call.id}" data-talkgroup-name="${escapeText(call.talk_group_name || 'Unknown Talk Group')}">More Info</button>
                 <!-- REMOVED: <input type="range" class="volume" min="0" max="1" step="0.1" value="1" data-call-id="${call.id}" aria-label="Volume control for call ${call.id}"> -->
             </div>
             <!-- REMOVED: <div class="additional-info"></div> -->
@@ -1535,6 +1583,15 @@ function addMarker(call, isNew = false) {
                 if (playPauseButton) {
                     playPauseButton.textContent = 'Play';
                 }
+                // Let go of the player and its decoded recording: opening the popup
+                // makes a new one every time. Kept, every popup ever opened stayed
+                // in memory for as long as the page was open.
+                try {
+                    wavesurfers[call.id].destroy();
+                } catch (e) {
+                    if (!e || e.name !== 'AbortError') console.warn(`Error releasing the player of call ${call.id}:`, e);
+                }
+                delete wavesurfers[call.id];
             }
             this.incidentList.querySelectorAll('audio').forEach(audio => audio.pause());
              // Optional: Remove history button listener on close?
@@ -1754,8 +1811,8 @@ function createLocationIQDropdown(inputElement, scope) {
       item.dataset.lon = result.lon;
       
       item.innerHTML = `
-        <div style="font-weight: bold; color: #00ccff;">${result.display_place || result.address?.name || 'Unknown'}</div>
-        <div style="color: #888; font-size: 11px;">${result.display_address || result.display_name || ''}</div>
+        <div style="font-weight: bold; color: #00ccff;">${escapeText(result.display_place || result.address?.name || 'Unknown')}</div>
+        <div style="color: #888; font-size: 11px;">${escapeText(result.display_address || result.display_name || '')}</div>
       `;
       
       item.addEventListener('click', () => {
@@ -1889,8 +1946,8 @@ async function startAddressSearch(callId, originalMarker, modal) {
     <div style="margin-bottom: 10px;"><strong>🔍 Search Address</strong></div>
     <div style="margin-bottom: 15px; padding: 10px; background-color: rgba(0, 51, 0, 0.7); border: 1px solid rgba(0, 255, 0, 0.3); border-radius: 4px; text-align: left; max-height: 60px; overflow-y: auto;">
       <div style="display: flex; align-items: center; gap: 8px;">
-        <span style="color: #00ccff; font-weight: bold;">${category}</span>
-        <span style="flex: 1; color: #00ff00; overflow: hidden; text-overflow: ellipsis;">${transcription}</span>
+        <span style="color: #00ccff; font-weight: bold;">${escapeText(category)}</span>
+        <span style="flex: 1; color: #00ff00; overflow: hidden; text-overflow: ellipsis;">${escapeText(transcription)}</span>
       </div>
     </div>
     <div id="address-search-container" style="display: flex; justify-content: center; margin-bottom: 10px; padding: 0 15px;">
@@ -2458,6 +2515,15 @@ function smoothFlyToNewMarker(marker, callback) {
     const minZoom = map.getMinZoom();
     const targetZoom = Math.min(appConfig.animation.targetZoom, maxZoom);
 
+    // A tab in the background draws no animation frames, so a flight there never
+    // ends and every later call would wait behind it. Go straight to the marker.
+    if (document.hidden) {
+        console.log('[Track New Call] Page is in the background: moving without animation.');
+        map.setView(marker.getLatLng(), targetZoom, { animate: false });
+        callback();
+        return;
+    }
+
     // Disable map interactions during animation
     map.dragging.disable();
     map.scrollWheelZoom.disable();
@@ -2466,29 +2532,59 @@ function smoothFlyToNewMarker(marker, callback) {
     map.keyboard.disable();
     if (map.tap) map.tap.disable();
 
+    let finished = false;
+    let jumped = false; // the flight was cut short: its remaining steps do nothing
+    const finish = () => {
+        if (finished) return;
+        finished = true;
+        document.removeEventListener('visibilitychange', jumpIfHidden);
+        clearTimeout(overdue);
+        console.log('[Track New Call] Final animation step ended. Executing callback.');
+        callback();
+
+        // Re-enable map interactions
+        map.dragging.enable();
+        map.scrollWheelZoom.enable();
+        map.doubleClickZoom.enable();
+        map.boxZoom.enable();
+        map.keyboard.enable();
+        if (map.tap) map.tap.enable();
+    };
+    // Finish the move at once, without the rest of the flight.
+    function jump() {
+        if (finished) return;
+        jumped = true;
+        map.stop();
+        map.setView(marker.getLatLng(), targetZoom, { animate: false });
+        finish();
+    }
+    // The page went to the background in mid-flight.
+    function jumpIfHidden() {
+        if (document.hidden) jump();
+    }
+    document.addEventListener('visibilitychange', jumpIfHidden);
+    // Frames can also stop without the page being told it is hidden (a covered
+    // window, an embedded browser). A flight still going well after its three
+    // steps should have ended is finished the same way.
+    const overdue = setTimeout(jump, (appConfig.animation.duration * 3 + 5) * 1000);
+
     // Step 1: Always zoom out to configured level (or minZoom if it's higher)
     const zoomOutLevel = Math.max(appConfig.animation.zoomOutLevel, minZoom);
     map.flyTo(map.getCenter(), zoomOutLevel, { duration: appConfig.animation.duration });
 
     map.once('moveend', function() {
+        if (jumped) return;
         // Step 2: Fly to the marker's location at zoom out level
         map.flyTo(marker.getLatLng(), zoomOutLevel, { duration: appConfig.animation.duration });
 
         map.once('moveend', function() {
+            if (jumped) return;
             // Step 3: Zoom in to the target zoom level
             map.flyTo(marker.getLatLng(), targetZoom, { duration: appConfig.animation.duration });
 
             map.once('moveend', function() {
-                console.log('[Track New Call] Final animation step ended. Executing callback.');
-                callback();
-
-                // Re-enable map interactions
-                map.dragging.enable();
-                map.scrollWheelZoom.enable();
-                map.doubleClickZoom.enable();
-                map.boxZoom.enable();
-                map.keyboard.enable();
-                if (map.tap) map.tap.enable();
+                if (jumped) return;
+                finish();
             });
         });
     });
@@ -2862,7 +2958,8 @@ function pageTonesBadge(call) {
 function transcriptionWithTones(call, emptyText) {
     const badge = pageTonesBadge(call);
     const text = call && call.transcription;
-    if (text) return badge ? `${badge} ${text}` : text;
+    // The words are text, never HTML (the badge is made here).
+    if (text) return badge ? `${badge} ${escapeText(text)}` : escapeText(text);
     return badge || emptyText;
 }
 
@@ -2940,6 +3037,21 @@ function setupSearch() {
     searchInput.addEventListener('keydown', (event) => {
         if (event.key === 'Escape') hideSearchPanel();
     });
+
+    // The X at the right end of the box: there while the box holds text, empties it.
+    const clearButton = document.getElementById('search-clear');
+    if (clearButton) {
+        const showClear = () => { clearButton.hidden = searchInput.value === ''; };
+        searchInput.addEventListener('input', showClear);
+        // The focus stays where it is: a phone's keyboard neither opens nor closes.
+        clearButton.addEventListener('mousedown', (event) => event.preventDefault());
+        clearButton.addEventListener('click', () => {
+            searchInput.value = '';
+            // The same path as deleting the text by hand.
+            searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        showClear();
+    }
     window.addEventListener('resize', placeSearchPanel);
 
     // A call the summary names opens from the ticker.
@@ -4153,7 +4265,7 @@ function showNotification(message, type = 'success') {
   notification.innerHTML = `
     <div class="flex items-center">
       <span style="margin-right: 8px;">${type === 'success' ? '✓' : '✕'}</span>
-      <span>${message}</span>
+      <span>${escapeText(message)}</span>
     </div>
   `;
   
@@ -4296,11 +4408,11 @@ function loadUsersList() {
                 usersList.innerHTML = users.map(user => `
                     <div class="user-item">
                         <div class="user-info">
-                            <strong>${user.username}</strong><br>
+                            <strong>${escapeText(user.username)}</strong><br>
                             <small>Created: ${new Date(user.created_at).toLocaleString()}</small>
                         </div>
                         <div class="user-actions">
-                            <button class="delete-user-btn" data-user-id="${user.id}">Delete</button>
+                            <button class="delete-user-btn" data-user-id="${escapeText(user.id)}">Delete</button>
                         </div>
                     </div>
                 `).join('');
@@ -4428,13 +4540,13 @@ function loadSessionsList() {
                 <div class="session-item ${session.token === currentSessionToken ? 'current-session' : ''}">
                     <div class="session-info">
                         <div class="session-details">
-                            <strong>${session.username}</strong>
+                            <strong>${escapeText(session.username)}</strong>
                             ${session.token === currentSessionToken ? ' (Current Session)' : ''}<br>
                             <small>Created: ${new Date(session.created_at).toLocaleString()}</small><br>
                             <small>Expires: ${new Date(session.expires_at).toLocaleString()}</small>
                             <div class="device-info">
-                                <small>${session.user_agent || 'Unknown Device'}</small><br>
-                                <small>IP: ${session.ip_address || 'Unknown'}</small>
+                                <small>${escapeText(session.user_agent || 'Unknown Device')}</small><br>
+                                <small>IP: ${escapeText(session.ip_address || 'Unknown')}</small>
                             </div>
                         </div>
                         <div class="session-actions">
@@ -5773,8 +5885,8 @@ function populatePurgeTalkgroupList() {
                 <hr style="margin: 8px 0; border: none; border-top: 1px solid #ccc;">
                 ${talkgroups.map(tg => `
                     <div class="purge-talkgroup-item">
-                        <input type="checkbox" id="purge-tg-${tg.id}" data-tg-id="${tg.id}" class="individual-tg" />
-                        <label for="purge-tg-${tg.id}">${tg.name}</label>
+                        <input type="checkbox" id="purge-tg-${escapeText(tg.id)}" data-tg-id="${escapeText(tg.id)}" class="individual-tg" />
+                        <label for="purge-tg-${escapeText(tg.id)}">${escapeText(tg.name)}</label>
                     </div>
                 `).join('')}
             `;

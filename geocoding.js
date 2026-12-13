@@ -3,6 +3,7 @@
 require('dotenv').config();
 const fetch = require('node-fetch');
 const winston = require('winston');
+const rootLogFiles = require('./src/rootLogFiles');
 const moment = require('moment-timezone');
 const fs = require('fs');
 const path = require('path');
@@ -100,8 +101,9 @@ const logger = winston.createLogger({
     })
   ),
   transports: [
-    new winston.transports.File({ filename: 'error.log', level: 'error' }),
-    new winston.transports.File({ filename: 'combined.log' }),
+    // error.log and combined.log: shared with bot.js and capped in size (src/rootLogFiles.js)
+    rootLogFiles.errorFile,
+    rootLogFiles.combinedFile,
     new winston.transports.Console()
   ]
 });
@@ -634,6 +636,19 @@ Respond with exactly one word: YES or NO.`;
   return isYes;
 }
 
+// A request that failed for a passing reason (the AI server was busy, still
+// loading its model, or out of reach) is made once more, so one bad moment
+// no longer costs the call its place on the map.
+const AI_REQUEST_FAILED = Symbol('AI request failed');
+const AI_RETRY_DELAY_MS = 5000;
+function isPassingAIError(error) {
+  if (error.name === 'AbortError') return true; // no answer in time
+  const status = /status: (\d{3})/.exec(String(error.message || ''));
+  if (!status) return true; // network trouble
+  const code = Number(status[1]);
+  return code === 408 || code === 429 || code >= 500;
+}
+
 /**
  * Uses local LLM to extract and complete addresses from the full transcript. (remains the same)
  * @param {string} transcript - The full transcript text.
@@ -641,6 +656,18 @@ Respond with exactly one word: YES or NO.`;
  * @returns {Promise<string|null>} - The extracted and completed address or null if not found.
  */
 async function extractAddressWithLLM(transcript, town) {
+  let result = await requestAddressFromLLM(transcript, town);
+  if (result === AI_REQUEST_FAILED) {
+    logger.warn(`[Geocoding] The AI address request failed; trying once more in ${AI_RETRY_DELAY_MS / 1000} s`);
+    await new Promise((resolve) => setTimeout(resolve, AI_RETRY_DELAY_MS));
+    result = await requestAddressFromLLM(transcript, town);
+  }
+  return result === AI_REQUEST_FAILED ? null : result;
+}
+
+// One request. Returns the address, null for "none found", or AI_REQUEST_FAILED.
+async function requestAddressFromLLM(transcript, town) {
+  let timeoutId = null; // cleared when the request ends, however it ends
   try {
     const countiesString = TARGET_COUNTIES.join(', ');
     // What goes after the street when the transcript names no town: the
@@ -689,7 +716,7 @@ Transcript (${town ? `from a ${town} dispatch channel` : 'from a county-wide dis
     // Add AbortController for timeout
     const controller = new AbortController();
     const AI_TIMEOUT_MS = parseInt(process.env.AI_EXTRACT_TIMEOUT_MS, 10) || 90000; // room for a local model to load
-    const timeoutId = setTimeout(() => {
+    timeoutId = setTimeout(() => {
         logger.warn(`[Geocoding] AI request timed out after ${AI_TIMEOUT_MS / 1000}s for address extraction.`);
         controller.abort();
     }, AI_TIMEOUT_MS);
@@ -797,13 +824,14 @@ Transcript (${town ? `from a ${town} dispatch channel` : 'from a county-wide dis
 
     return extractedAddress;
   } catch (error) {
+    clearTimeout(timeoutId);
     // Check specifically for AbortError (timeout)
     if (error.name === 'AbortError') {
          logger.error(`[Geocoding] AI request timed out during address extraction: ${error.message}`);
-         return null; // Return null on timeout
+         return AI_REQUEST_FAILED;
     }
     logger.error(`Error extracting address with LLM: ${error.message}`);
-    return null;
+    return isPassingAIError(error) ? AI_REQUEST_FAILED : null;
   }
 }
 

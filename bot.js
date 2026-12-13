@@ -131,6 +131,7 @@ const { spawn } = require('child_process');
 const { Readable } = require('stream');
 const fetch = require('node-fetch');
 const winston = require('winston');
+const rootLogFiles = require('./src/rootLogFiles');
 const moment = require('moment-timezone');
 const TALK_GROUPS = {};
 const readline = require('readline');
@@ -792,15 +793,10 @@ const logger = winston.createLogger({
   ),
   transports: [
     // File transports log everything (info and above) as JSON
-    new winston.transports.File({
-        filename: 'error.log',
-        level: 'error', // Only errors
-        format: winston.format.json()
-    }),
-    new winston.transports.File({
-        filename: 'combined.log', // Info, warn, error
-        format: winston.format.json()
-     }),
+    // error.log and combined.log: shared with geocoding.js and capped in size
+    // (src/rootLogFiles.js). The format above already writes each line as JSON.
+    rootLogFiles.errorFile,
+    rootLogFiles.combinedFile,
 
     // Console transport has special filtering and coloring
     new winston.transports.Console({
@@ -1335,6 +1331,29 @@ const validateApiKey = async (key) => {
   return null;
 };
 
+// The file name is built from what the sender says, so only letters and digits
+// get into it (anything else could point outside the audio folder).
+const safeNamePart = (value, fallback) => {
+  const cleaned = String(value == null ? '' : value).replace(/[^a-zA-Z0-9]/g, '_').slice(0, 64);
+  return cleaned || fallback;
+};
+
+// Two calls can come out with the same name (same second, channel and radio):
+// the second one used to replace the first one's recording. A name already in
+// use gets "_2", "_3"... instead.
+const namesBeingSaved = new Set();
+const uploadNameTaken = (name) => namesBeingSaved.has(name)
+  || fs.existsSync(path.join(UPLOAD_DIR, name))
+  || (STORAGE_IS_LOCAL && fs.existsSync(path.join(storage.baseDir, name)));
+const reserveUploadName = (filename) => {
+  const ext = path.extname(filename);
+  const base = filename.slice(0, filename.length - ext.length);
+  let name = filename;
+  for (let n = 2; n < 1000 && uploadNameTaken(name); n++) name = `${base}_${n}${ext}`;
+  namesBeingSaved.add(name);
+  return name;
+};
+
 const generateCustomFilename = (fields, originalFilename) => {
   const date = new Date(parseInt(fields.dateTime) * 1000);
   const dateStr = date
@@ -1348,16 +1367,16 @@ const generateCustomFilename = (fields, originalFilename) => {
   const talkgroupInfo = fields.talkgroupLabel
     ? fields.talkgroupLabel.replace(/[^a-zA-Z0-9]/g, '_')
     : 'Unknown_Talkgroup';
-  const talkgroup = fields.talkgroup || 'Unknown';
-  const source = fields.source || 'Unknown';
+  const talkgroup = safeNamePart(fields.talkgroup, 'Unknown');
+  const source = safeNamePart(fields.source, 'Unknown');
   
   // Get the file extension - either from the original file or use appropriate default
   // TrunkRecorder sends M4A files, others typically send MP3
   let extension;
   if (originalFilename) {
     extension = path.extname(originalFilename).toLowerCase();
-    if (!extension || extension === '.') {
-      // If we're missing a valid extension
+    if (!/^\.[a-z0-9]{1,5}$/.test(extension)) {
+      // Missing, or not a plain extension (the sender chose this name too)
       extension = fields.audioType === 'audio/mp4' ? '.m4a' : '.mp3';
     }
   } else {
@@ -1382,9 +1401,16 @@ app.use((req, res, next) => {
 });
 
 const isIgnoredFileType = (filename) => {
-  const extension = path.extname(filename).toLowerCase();
+  // A file part can arrive without a name.
+  const extension = path.extname(String(filename || '')).toLowerCase();
   return extension === '.pcm'; // Only ignore PCM files, allow MP3 and M4A
 };
+
+// Health check for call intake. Docker asks this one as well as the map's, so
+// a stuck intake no longer shows as healthy.
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok', uptimeSec: Math.round(process.uptime()), time: new Date().toISOString() });
+});
 
 // Route: /api/call-upload
 app.post('/api/call-upload', (req, res) => {
@@ -1412,6 +1438,12 @@ app.post('/api/call-upload', (req, res) => {
     let fileInfo = null;
     let fileBuffer = null;
     
+    // A cut-off or malformed upload is answered, not left to end the app.
+    bb.on('error', (err) => {
+      logger.warn(`SDRTrunk upload could not be read: ${err.message}`);
+      sendResponse(400, 'Malformed upload.');
+    });
+
     // Fast detection of test field
     bb.on('field', (name, val) => {
       hasFields = true;
@@ -1422,11 +1454,15 @@ app.post('/api/call-upload', (req, res) => {
         // Immediately respond to test requests
         logger.info('SDRTrunk test request detected, sending response');
         sendResponse(200, 'incomplete call data: no talkgroup');
-        bb.destroy(); // Stop parsing
+        // The rest of the request is read and dropped. Stopping the parser here
+        // (bb.destroy()) raised an error nothing caught, which ended the app.
       }
     });
     
     bb.on('file', (name, file, info) => {
+      // A cut-off upload ends its file part with an error as well: without a
+      // listener here that error ended the app. The parser's 'error' answers it.
+      file.on('error', () => {});
       hasFile = true;
       fileInfo = { originalFilename: info.filename };
       
@@ -1491,10 +1527,11 @@ app.post('/api/call-upload', (req, res) => {
         }
         
         if (fileInfo && fileBuffer) {
-          const customFilename = generateCustomFilename(fields, fileInfo.originalFilename);
+          const customFilename = reserveUploadName(generateCustomFilename(fields, fileInfo.originalFilename));
           const saveTo = path.join(UPLOAD_DIR, customFilename);
           
           fs.writeFile(saveTo, fileBuffer, (err) => {
+            namesBeingSaved.delete(customFilename); // written: the file itself holds the name now
             if (err) {
               logger.error('Error saving file:', err);
               return sendResponse(500, 'Error saving file');
@@ -1540,8 +1577,19 @@ app.post('/api/call-upload', (req, res) => {
     let fileInfo = null;
     let fileBuffer = null;
     let isTrunkRecorder = true; // Default to TrunkRecorder for non-SDRTrunk requests
+    let uploadFailed = false;
+
+    // A cut-off or malformed upload is answered, not left to end the app.
+    bb.on('error', (err) => {
+      uploadFailed = true;
+      logger.warn(`Upload could not be read: ${err.message}`);
+      sendResponse(400, 'Malformed upload.');
+    });
     
     bb.on('file', (name, file, info) => {
+      // A cut-off upload ends its file part with an error as well: without a
+      // listener here that error ended the app. The parser's 'error' answers it.
+      file.on('error', () => { uploadFailed = true; });
       fileInfo = { originalFilename: info.filename };
       
       if (isIgnoredFileType(info.filename)) {
@@ -1726,6 +1774,7 @@ app.post('/api/call-upload', (req, res) => {
     });
     
     bb.on('close', async () => {
+      if (uploadFailed) return; // already answered; a partial recording is not kept
       // Log all fields we received for debugging
       const allFieldNames = Object.keys(fields);
       logger.info(`[FIELDS SUMMARY] Total fields received: ${allFieldNames.length}`);
@@ -1813,10 +1862,11 @@ app.post('/api/call-upload', (req, res) => {
         
         if (fileInfo && fileBuffer) {
           // Use the parsed callDateTime when generating filename and calling handleNewAudio
-          const customFilename = generateCustomFilename({...fields, dateTime: callDateTime.getTime() / 1000}, fileInfo.originalFilename); // Pass seconds for filename generator
+          const customFilename = reserveUploadName(generateCustomFilename({...fields, dateTime: callDateTime.getTime() / 1000}, fileInfo.originalFilename)); // Pass seconds for filename generator
           const saveTo = path.join(UPLOAD_DIR, customFilename);
           
           fs.writeFile(saveTo, fileBuffer, (err) => {
+            namesBeingSaved.delete(customFilename); // written: the file itself holds the name now
             if (err) {
               logger.error('Error saving file:', err);
               return sendResponse(500, 'Error saving file');
@@ -2705,8 +2755,22 @@ function processNextTranscription() {
   }
 }
 
+// A transcription request that failed for a passing reason (the server was
+// busy, restarting or out of reach, or took too long) is tried again, twice at
+// most, before the call is left without text.
+const TRANSCRIBE_RETRY_DELAYS_MS = [5000, 20000];
+const isPassingHttpError = (status) => status === 408 || status === 429 || status >= 500;
+function retryTranscription(transcribe, filePath, callback, attempt, why) {
+  const delay = TRANSCRIBE_RETRY_DELAYS_MS[attempt - 1];
+  if (delay === undefined) return false;
+  logger.warn(`Transcription of ${path.basename(filePath)} failed (${why}); trying again in ${delay / 1000} s (try ${attempt + 1} of ${TRANSCRIBE_RETRY_DELAYS_MS.length + 1})`);
+  setTimeout(() => transcribe(filePath, callback, attempt + 1), delay);
+  return true;
+}
+
 // *** NEW FUNCTION for Remote Transcription ***
-async function transcribeAudioRemotely(filePath, callback) {
+async function transcribeAudioRemotely(filePath, callback, attempt = 1) {
+  let timeoutId = null; // cleared when the request ends, however it ends
   // Ensure URL is configured for remote mode
   if (!FASTER_WHISPER_SERVER_URL) {
     logger.error('FATAL: FASTER_WHISPER_SERVER_URL is not configured for remote mode.');
@@ -2769,7 +2833,7 @@ async function transcribeAudioRemotely(filePath, callback) {
 
     // Use a manual timeout for broader Node version compatibility
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => {
+    timeoutId = setTimeout(() => {
         logger.error(`Remote transcription request timed out after 120s for ${filenameForLog}`);
         controller.abort();
     }, 120000); // 120 seconds
@@ -2787,6 +2851,7 @@ async function transcribeAudioRemotely(filePath, callback) {
           errorBody = await response.text();
       } catch (e) { /* ignore */ }
       logger.error(`Remote transcription server error for ${filenameForLog}: ${errorBody}`);
+      if (isPassingHttpError(response.status) && retryTranscription(transcribeAudioRemotely, filePath, callback, attempt, `HTTP ${response.status}`)) return;
       if (callback) callback(""); // Indicate failure
       return;
     }
@@ -2801,18 +2866,22 @@ async function transcribeAudioRemotely(filePath, callback) {
     }
 
   } catch (error) {
+     clearTimeout(timeoutId);
      if (error.name === 'AbortError') {
          // Timeout already logged by the timeout handler
+         if (retryTranscription(transcribeAudioRemotely, filePath, callback, attempt, 'no answer in 120 s')) return;
          if (callback) callback(""); // Indicate failure on timeout
      } else {
         const filenameForLog = path.basename(filePath);
         logger.error(`Error during remote transcription API call for ${filenameForLog}: ${error.message}`, { stack: error.stack });
+        if (retryTranscription(transcribeAudioRemotely, filePath, callback, attempt, error.message)) return;
         if (callback) callback(""); // Indicate failure on other errors
      }
   }
 }
 
-async function transcribeWithOpenAIAPI(filePath, callback) {
+async function transcribeWithOpenAIAPI(filePath, callback, attempt = 1) {
+  let timeoutId = null; // cleared when the request ends, however it ends
   // Check for API Key
   if (!OPENAI_API_KEY) {
     logger.error('FATAL: TRANSCRIPTION_MODE is openai, but OPENAI_API_KEY is not configured.');
@@ -2856,7 +2925,7 @@ async function transcribeWithOpenAIAPI(filePath, callback) {
     logger.info(`Sending OpenAI transcription request for ${filenameForLog} to ${apiEndpoint} using model: ${modelToUse} with temperature: ${temperature}`);
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => {
+    timeoutId = setTimeout(() => {
         logger.error(`OpenAI transcription request timed out after 120s for ${filenameForLog}`);
         controller.abort();
     }, 120000); // 120 seconds
@@ -2879,6 +2948,7 @@ async function transcribeWithOpenAIAPI(filePath, callback) {
           errorBody = await response.text();
       } catch (e) { /* ignore */ }
       logger.error(`OpenAI transcription API error for ${filenameForLog}: ${errorBody}`);
+      if (isPassingHttpError(response.status) && retryTranscription(transcribeWithOpenAIAPI, filePath, callback, attempt, `HTTP ${response.status}`)) return;
       if (callback) callback("");
       return;
     }
@@ -2892,17 +2962,21 @@ async function transcribeWithOpenAIAPI(filePath, callback) {
     }
 
   } catch (error) {
+     clearTimeout(timeoutId);
      if (error.name === 'AbortError') {
+         if (retryTranscription(transcribeWithOpenAIAPI, filePath, callback, attempt, 'no answer in 120 s')) return;
          if (callback) callback("");
      } else {
         const filenameForLog = path.basename(filePath);
         logger.error(`Error during OpenAI transcription API call for ${filenameForLog}: ${error.message}`, { stack: error.stack });
+        if (retryTranscription(transcribeWithOpenAIAPI, filePath, callback, attempt, error.message)) return;
         if (callback) callback("");
      }
   }
 }
 
-async function transcribeWithICADAPI(filePath, callback) {
+async function transcribeWithICADAPI(filePath, callback, attempt = 1) {
+  let timeoutId = null; // cleared when the request ends, however it ends
   // Check for ICAD URL
   if (!ICAD_URL) {
     logger.error('FATAL: TRANSCRIPTION_MODE is icad, but ICAD_URL is not configured.');
@@ -2938,7 +3012,7 @@ async function transcribeWithICADAPI(filePath, callback) {
     logger.info(`Sending ICAD transcription request for ${filenameForLog} to ${apiEndpoint} using model/profile: ${modelToUse} (${authStatus})`);
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => {
+    timeoutId = setTimeout(() => {
         logger.error(`ICAD transcription request timed out after 120s for ${filenameForLog}`);
         controller.abort();
     }, 120000); // 120 seconds
@@ -2967,6 +3041,7 @@ async function transcribeWithICADAPI(filePath, callback) {
           errorBody = await response.text();
       } catch (e) { /* ignore */ }
       logger.error(`ICAD transcription API error for ${filenameForLog}: ${errorBody}`);
+      if (isPassingHttpError(response.status) && retryTranscription(transcribeWithICADAPI, filePath, callback, attempt, `HTTP ${response.status}`)) return;
       if (callback) callback("");
       return;
     }
@@ -2980,11 +3055,14 @@ async function transcribeWithICADAPI(filePath, callback) {
     }
 
   } catch (error) {
+     clearTimeout(timeoutId);
      if (error.name === 'AbortError') {
+         if (retryTranscription(transcribeWithICADAPI, filePath, callback, attempt, 'no answer in 120 s')) return;
          if (callback) callback("");
      } else {
         const filenameForLog = path.basename(filePath);
         logger.error(`Error during ICAD transcription API call for ${filenameForLog}: ${error.message}`, { stack: error.stack });
+        if (retryTranscription(transcribeWithICADAPI, filePath, callback, attempt, error.message)) return;
         if (callback) callback("");
      }
   }
@@ -3195,6 +3273,9 @@ function handleNewAudio(audioData) {
 
         const transcriptionId = this.lastID; // Get the ID from the database insert
         logger.info(`Created transcription record ID ${transcriptionId} using storage path: ${storagePath}`);
+        // Unfinished until its text and address are worked out: a call cut off
+        // by a restart is finished at the next start (finishInterruptedCalls).
+        db.run('UPDATE transcriptions SET unfinished = 1 WHERE id = ?', [transcriptionId], () => {});
         // Who was talking: kept for linking a unit's later calls to an incident.
         incidents.saveRadios(db, transcriptionId, { source, talkerAlias, srcList });
 
@@ -3247,6 +3328,7 @@ function handleNewAudio(audioData) {
                 logger.warn(`srcList: ${srcList}, freqList: ${freqList}`);
                 // Fall through to normal processing
               } else {
+                markCallFinished(transcriptionId); // its segments are handled as a whole
                 logger.info(`Created ${segmentDefinitions.length} segment definitions for merged call ${transcriptionId}`);
                 segmentDefinitions.forEach((seg, idx) => {
                   logger.info(`Segment ${idx}: ${seg.sourceDisplay} (${seg.sourceId}) from ${seg.startPos}s to ${seg.endPos}s (${seg.errors}E/${seg.spikes}S)`);
@@ -3340,6 +3422,7 @@ function handleNewAudio(audioData) {
                   logger.warn(warningMsg);
                   updateTranscription(transcriptionId, "", async () => {
                     logger.info(`Updated DB with empty transcription for ID ${transcriptionId}`);
+                    markCallFinished(transcriptionId);
                     
                     // *** IMPORTANT: Check for two-tone even with empty transcription ***
                     // Tone files might contain only tones without voice content
@@ -3409,6 +3492,7 @@ function handleNewAudio(audioData) {
                       });
                     });
                   }
+                  markCallFinished(transcriptionId);
                   logger.info(`Successfully processed: ${filename}`);
                 });
             };
@@ -3592,6 +3676,72 @@ function handleNewAudio(audioData) {
   }); // End of fs.readFile
 }
 
+// The call's text and address are settled (see finishInterruptedCalls).
+function markCallFinished(id) {
+  db.run('UPDATE transcriptions SET unfinished = NULL WHERE id = ?', [id], () => {});
+}
+
+// The address the AI heard, kept when the lookup could not place it: the call
+// gets no pin, but what was heard is no longer thrown away.
+function saveHeardAddress(id, address) {
+  db.run('UPDATE transcriptions SET heard_address = ? WHERE id = ?', [address, id], (err) => {
+    if (err) logger.warn(`Could not keep the heard address for ID ${id}: ${err.message}`);
+  });
+}
+
+// Calls that a restart cut off: received, but their text or address was never
+// worked out. Shortly after each start the recent ones are finished, one at a
+// time. (A call split into segments is not among them: handleNewAudio marks it
+// finished when the split begins. Local transcription is not used here, as
+// its own process is still starting up.)
+const INTERRUPTED_CALL_MAX_AGE_S = 2 * 60 * 60;
+async function finishInterruptedCalls() {
+  const transcribeByMode = {
+    remote: transcribeAudioRemotely,
+    openai: transcribeWithOpenAIAPI,
+    icad: transcribeWithICADAPI,
+  }[effectiveTranscriptionMode];
+  const since = Math.floor(Date.now() / 1000) - INTERRUPTED_CALL_MAX_AGE_S;
+  let rows;
+  try {
+    rows = await new Promise((resolve, reject) => db.all(
+      `SELECT id, talk_group_id, system, transcription, audio_file_path, storage_key, page_tones, lat
+       FROM transcriptions WHERE unfinished = 1 AND timestamp >= ? ORDER BY id LIMIT 200`,
+      [since],
+      (err, found) => (err ? reject(err) : resolve(found || []))
+    ));
+  } catch (err) {
+    logger.warn(`Could not look for calls cut off by the restart: ${err.message}`);
+    return;
+  }
+  if (!rows.length) return;
+  logger.info(`Finishing ${rows.length} call(s) that the restart cut off`);
+  for (const row of rows) {
+    // Marked first: each call gets this one try, whatever happens.
+    markCallFinished(row.id);
+    try {
+      let text = row.transcription || '';
+      if (!text) {
+        let tonesOnly = false;
+        try { tonesOnly = !!(row.page_tones && JSON.parse(row.page_tones).tonesOnly); } catch (_) { /* not JSON */ }
+        const name = row.storage_key || row.audio_file_path || '';
+        const file = [STORAGE_IS_LOCAL ? path.join(storage.baseDir, name) : null, path.join(UPLOAD_DIR, name)]
+          .find((candidate) => name && candidate && fs.existsSync(candidate));
+        if (tonesOnly || !transcribeByMode || !file || !shouldTranscribe(row.talk_group_id, row.system)) continue;
+        text = await new Promise((resolve) => transcribeByMode(file, (result) => resolve(result || '')));
+        if (!text) continue;
+        await new Promise((resolve) => updateTranscription(row.id, text, resolve));
+      } else if (row.lat != null) {
+        continue; // its text and place were both done
+      }
+      await handleNewTranscription(row.id, text, row.talk_group_id, row.system, null, null, null, null, row.audio_file_path);
+      logger.info(`Finished call ID ${row.id} after the restart`);
+    } catch (err) {
+      logger.warn(`Could not finish call ID ${row.id} after the restart: ${err.message}`);
+    }
+  }
+}
+
 // Function to update transcription
 function updateTranscription(id, transcriptionText, callback) {
   logger.info(`Calling updateTranscription for ID ${id}`);
@@ -3623,33 +3773,66 @@ function cleanupOldAudioFiles() {
   });
 
   // Prune stored audio objects/files older than the retention window.
-  if (RETENTION_DAYS > 0 && storage) {
-    const cutoffSec = Math.floor((Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000) / 1000);
-    db.all(
-      `SELECT id, storage_key, audio_file_path FROM transcriptions WHERE timestamp < ? AND (storage_key IS NOT NULL OR audio_file_path IS NOT NULL) LIMIT 5000`,
-      [cutoffSec],
-      async (err, rows) => {
-        if (err) { logger.error(`Retention query failed: ${err.message}`); return; }
-        if (!rows || !rows.length) return;
-        let removed = 0;
-        for (const row of rows) {
-          const key = row.storage_key || row.audio_file_path;
-          if (!key) continue;
-          try {
-            await storage.delete(key);
-            db.run('UPDATE transcriptions SET storage_key = NULL WHERE id = ?', [row.id], () => {});
-            removed += 1;
-          } catch (e) {
-            logger.warn(`Retention: could not delete ${key}: ${e.message}`);
-          }
+  if (RETENTION_DAYS > 0 && storage) pruneOldRecordings();
+}
+
+// Removes every stored recording older than the retention window, a batch at a
+// time. The call's row stays; it just has no audio any more. Rows from before
+// storage_key existed carry only audio_file_path: once their file is gone they
+// are marked through storage_mode, so no later run looks at them again.
+let pruningRecordings = false;
+async function pruneOldRecordings() {
+  if (pruningRecordings) return;
+  pruningRecordings = true;
+  const all = (sql, params) => new Promise((resolve, reject) => db.all(sql, params, (err, rows) => (err ? reject(err) : resolve(rows || []))));
+  const run = (sql, params) => new Promise((resolve, reject) => db.run(sql, params, (err) => (err ? reject(err) : resolve())));
+  const cutoffSec = Math.floor((Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000) / 1000);
+  let removed = 0;
+  let lastId = 0;
+  try {
+    for (;;) {
+      // By id, so a recording that will not delete is passed over, not met again
+      // and again in the same run.
+      const rows = await all(
+        `SELECT id, storage_key, audio_file_path FROM transcriptions
+         WHERE id > ? AND timestamp < ?
+           AND (storage_key IS NOT NULL OR (storage_mode IS NULL AND audio_file_path IS NOT NULL))
+         ORDER BY id LIMIT 200`,
+        [lastId, cutoffSec]
+      );
+      if (!rows.length) break;
+      lastId = rows[rows.length - 1].id;
+      const done = [];
+      for (const row of rows) {
+        const key = row.storage_key || row.audio_file_path;
+        try {
+          await storage.delete(key);
+          done.push(row.id);
+        } catch (e) {
+          // Left as it is: the next run tries again.
+          logger.warn(`Retention: could not delete ${key}: ${e.message}`);
         }
-        if (removed) logger.info(`Retention: removed ${removed} audio objects older than ${RETENTION_DAYS} days.`);
       }
-    );
+      if (done.length) {
+        await run(
+          `UPDATE transcriptions SET storage_key = NULL, storage_mode = COALESCE(storage_mode, 'removed')
+           WHERE id IN (${done.map(() => '?').join(',')})`,
+          done
+        );
+        removed += done.length;
+      }
+    }
+    if (removed) logger.info(`Retention: removed ${removed} audio objects older than ${RETENTION_DAYS} days.`);
+  } catch (err) {
+    logger.error(`Retention run failed: ${err.message}`);
+  } finally {
+    pruningRecordings = false;
   }
 }
 
-// Run cleanup every day
+// Run cleanup a few minutes after every start, and then every day. (With only
+// the daily timer, an app restarted more often than that never cleaned up.)
+setTimeout(cleanupOldAudioFiles, 3 * 60 * 1000);
 setInterval(cleanupOldAudioFiles, 24 * 60 * 60 * 1000);
 
 // Function to transcribe audio
@@ -4200,6 +4383,7 @@ async function extractAndProcessAddress(id, transcriptionText, talkGroupID, syst
       } else {
         logger.info(`Failed to geocode address for ID ${id}: ${extractedAddress}`);
         await updateDatabaseWithNullCoordinates(id);
+        saveHeardAddress(id, extractedAddress);
       }
     } else {
       logger.info(`No address found for ID ${id}. Skipping geocoding.`);
@@ -4727,7 +4911,9 @@ function saveSummaryToJson(summary, highlights) {
           timestampDisplay = originalTimestamp.toLocaleTimeString('en-US', {
             hour: 'numeric',
             minute: '2-digit',
-            hour12: true
+            hour12: true,
+            // The configured zone: without it the time is the server's (UTC in Docker).
+            timeZone: TIMEZONE || undefined
           });
 
           if (timestampDisplay === 'Invalid Date') {
@@ -4846,12 +5032,22 @@ async function startBotServices() {
     startSummaryScheduler();
 
     isBootComplete = true;
+    // Calls the last shutdown cut off are finished now, once the rest is up.
+    setTimeout(() => {
+      finishInterruptedCalls().catch((e) => logger.warn(`Finishing interrupted calls failed: ${e.message}`));
+    }, 15000);
     logger.info('Services started. Ingestion + web map are live.');
   } catch (error) {
     logger.error('Error starting bot services:', error);
     throw error;
   }
 }
+
+// A failed step that nothing was waiting for used to end the whole app, and
+// with it every call still being worked on. It is logged instead.
+process.on('unhandledRejection', (reason) => {
+  logger.error(`Unhandled promise rejection: ${reason && reason.stack ? reason.stack : reason}`);
+});
 
 // Handle process termination
 process.on('SIGINT', () => {

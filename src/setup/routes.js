@@ -435,7 +435,7 @@ function mountSetup(app, deps = {}) {
     const params = [];
     if (search) { where.push('(t.transcription LIKE ? OR t.talk_group_id LIKE ?)'); params.push(`%${search}%`, `%${search}%`); }
     db.all(
-      `SELECT t.id, t.talk_group_id, t.system, t.timestamp, t.transcription, t.address,
+      `SELECT t.id, t.talk_group_id, t.system, t.timestamp, t.transcription, t.address, t.heard_address,
               COALESCE(
                 (SELECT alpha_tag FROM talk_groups tg WHERE tg.id = t.talk_group_id AND tg.system = COALESCE(t.system,'') LIMIT 1),
                 (SELECT alpha_tag FROM talk_groups tg WHERE tg.id = t.talk_group_id AND tg.system = '' LIMIT 1),

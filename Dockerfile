@@ -61,8 +61,9 @@ RUN sed -i 's/\r$//' docker-entrypoint.sh && chmod +x docker-entrypoint.sh \
 
 EXPOSE 8080 3306
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=5 \
-  CMD curl -fsS http://localhost:8080/api/health || exit 1
+# Healthy = the map answers and, once setup is done, call intake answers too.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=5 \
+  CMD ["node", "/app/healthcheck.js"]
 
 # tini is PID 1: reaps the python/ffmpeg children, and -g passes "docker stop"
 # on to node through the entrypoint's restart loop.
