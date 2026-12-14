@@ -119,6 +119,8 @@ const path = require('path');
 const bcrypt = require('bcryptjs');
 const { createStorage, isDbMode } = require('./src/storage');
 const { runMigrations } = require('./src/db/migrations');
+const { setUpDatabaseFile } = require('./src/db/pragmas');
+const retention = require('./src/db/retention');
 const incidents = require('./src/incidents');
 const pageTones = require('./src/tones/pageTones');
 // Words Whisper gets wrong ("Czech person" for "check person"), put right
@@ -638,6 +640,9 @@ const allowedPatterns = [
   /^Local transcription service ready$/,
   /^Bot server is running on port \d+$/,
   /^Connected to SQLite database.$/,
+  /^Database journal mode: /,
+  /^Database stays in /,
+  /^Retention: /,
   /^Using talk groups from environment variables. Found \d+ talk groups$/,
   /^Loaded \d+ talk groups for geocoding$/,
   /^Initializing local transcription process...$/,
@@ -1119,6 +1124,19 @@ function startWebserver() {
 async function initializeBot() {
   try {
     logger.info('Starting bot initialization...');
+
+    // Step 0: WAL mode when the disk allows it (src/db/pragmas.js). First, while
+    // nothing else has the database open: the map server is started later.
+    const journal = await setUpDatabaseFile(db, './botdata.db');
+    if (journal.error) {
+      logger.warn(`Could not set the database journal mode: ${journal.error}`);
+    } else if (journal.mode !== 'wal' && journal.why) {
+      logger.info(`Database stays in ${journal.mode} mode: ${journal.why}`);
+    } else if (journal.changed) {
+      logger.info(`Database journal mode: ${journal.mode} (changed now)`);
+    } else {
+      logger.info(`Database journal mode: ${journal.mode}`);
+    }
 
     // Step 1: Initialize database
     await initializeDatabase();
@@ -3288,10 +3306,16 @@ function handleNewAudio(audioData) {
     // The map server uses the same database and can hold it for a moment:
     // a busy database is tried again rather than losing the call.
     const INSERT_RETRY_DELAYS_MS = [1000, 3000, 10000];
+    // unfinished = 1 until its text and address are worked out: a call cut off
+    // by a restart is finished at the next start (finishInterruptedCalls).
+    // Local storage: the upload is already in the audio folder, so the storage
+    // columns are set here too, not by one more write once it is saved.
     const insertCallRow = (attempt) => db.run(
-      `INSERT INTO transcriptions (talk_group_id, system, timestamp, transcription, audio_file_path, address, lat, lon, page_tones) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?)`,
+      `INSERT INTO transcriptions (talk_group_id, system, timestamp, transcription, audio_file_path, address, lat, lon, page_tones, unfinished, storage_key, storage_mode)
+       VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, 1, ?, ?)`,
       [talkGroupID, normalizeSystemLabel(systemName), unixTimestampSeconds, '', storagePath, // Use the Unix timestamp
-       pageTonesFound ? JSON.stringify(pageTonesFound) : null],
+       pageTonesFound ? JSON.stringify(pageTonesFound) : null,
+       STORAGE_IS_LOCAL ? storagePath : null, STORAGE_IS_LOCAL ? storage.type : null],
       function (err) {
         if (err) {
           const delay = INSERT_RETRY_DELAYS_MS[attempt - 1];
@@ -3307,9 +3331,6 @@ function handleNewAudio(audioData) {
 
         const transcriptionId = this.lastID; // Get the ID from the database insert
         logger.info(`Created transcription record ID ${transcriptionId} using storage path: ${storagePath}`);
-        // Unfinished until its text and address are worked out: a call cut off
-        // by a restart is finished at the next start (finishInterruptedCalls).
-        db.run('UPDATE transcriptions SET unfinished = 1 WHERE id = ?', [transcriptionId], () => {});
         // Who was talking: kept for linking a unit's later calls to an incident.
         incidents.saveRadios(db, transcriptionId, { source, talkerAlias, srcList });
 
@@ -3363,9 +3384,8 @@ function handleNewAudio(audioData) {
                     `No transcription obtained for ID ${transcriptionId} (${filename}) - file too short or no speech`;
                   
                   logger.warn(warningMsg);
-                  updateTranscription(transcriptionId, "", async () => {
+                  finishCallWithoutText(transcriptionId, async () => {
                     logger.info(`Updated DB with empty transcription for ID ${transcriptionId}`);
-                    markCallFinished(transcriptionId);
                     
                     // *** IMPORTANT: Check for two-tone even with empty transcription ***
                     // Tone files might contain only tones without voice content
@@ -3677,11 +3697,13 @@ function handleNewAudio(audioData) {
           const saveAudio = (attempt) => storage
             .save(storagePath, fileBuffer, contentType)
             .then(() => {
-              db.run(
-                'UPDATE transcriptions SET storage_key = ?, storage_mode = ? WHERE id = ?',
-                [storagePath, storage.type, transcriptionId],
-                () => {}
-              );
+              if (!STORAGE_IS_LOCAL) { // (local: set by the INSERT)
+                db.run(
+                  'UPDATE transcriptions SET storage_key = ?, storage_mode = ? WHERE id = ?',
+                  [storagePath, storage.type, transcriptionId],
+                  () => {}
+                );
+              }
               logger.info(`Stored audio for ID ${transcriptionId} in ${storage.type}: ${storagePath}`);
               if (STORAGE_IS_LOCAL) {
                 const finalLocal = path.join(storage.baseDir, storagePath);
@@ -3705,6 +3727,9 @@ function handleNewAudio(audioData) {
                 return;
               }
               logger.error(`Error storing audio for ID ${transcriptionId} (${storage.type}, key ${storagePath}): ${storeErr.message}. Keeping the call without its recording.`);
+              if (STORAGE_IS_LOCAL) { // the INSERT counted on this save
+                db.run('UPDATE transcriptions SET storage_key = NULL, storage_mode = NULL WHERE id = ?', [transcriptionId], () => {});
+              }
               afterStorageComplete(STORAGE_IS_LOCAL ? tempPath : null);
             });
           saveAudio(1);
@@ -3719,16 +3744,18 @@ function handleNewAudio(audioData) {
   }); // End of fs.readFile
 }
 
-// The call's text and address are settled (see finishInterruptedCalls).
+// The call's text and address are settled (see finishInterruptedCalls). The
+// address step usually did this already, in the same write as its result;
+// then this matches no row and writes nothing.
 function markCallFinished(id) {
-  db.run('UPDATE transcriptions SET unfinished = NULL WHERE id = ?', [id], () => {});
+  db.run('UPDATE transcriptions SET unfinished = NULL WHERE id = ? AND unfinished IS NOT NULL', [id], () => {});
 }
 
-// The address the AI heard, kept when the lookup could not place it: the call
-// gets no pin, but what was heard is no longer thrown away.
-function saveHeardAddress(id, address) {
-  db.run('UPDATE transcriptions SET heard_address = ? WHERE id = ?', [address, id], (err) => {
-    if (err) logger.warn(`Could not keep the heard address for ID ${id}: ${err.message}`);
+// No text came back: the call is done, in one write.
+function finishCallWithoutText(id, callback) {
+  db.run(`UPDATE transcriptions SET transcription = '', unfinished = NULL WHERE id = ?`, [id], (err) => {
+    if (err) logger.error('Error updating transcription:', err);
+    if (callback) callback();
   });
 }
 
@@ -3806,8 +3833,11 @@ function updateTranscription(id, transcriptionText, callback) {
 const AUDIO_RETENTION_DAYS = parseInt(process.env.AUDIO_RETENTION_DAYS, 10);
 const RETENTION_DAYS = Number.isFinite(AUDIO_RETENTION_DAYS) ? AUDIO_RETENTION_DAYS : 30;
 
-// Function to cleanup old audio files (DB blobs AND objects in the storage backend)
-function cleanupOldAudioFiles() {
+// Days to keep calls (text, pins, incidents); 0 = keep forever (src/db/retention.js).
+const CALL_RETENTION_DAYS = Math.max(0, parseInt(process.env.CALL_RETENTION_DAYS, 10) || 0);
+
+// Old audio (DB blobs AND objects in the storage backend), then old calls.
+async function cleanupOldData() {
   // Always prune the legacy listen-live blobs after 7 days.
   const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
   db.run(`DELETE FROM audio_files WHERE created_at < ?`, [sevenDaysAgo], (err) => {
@@ -3816,7 +3846,27 @@ function cleanupOldAudioFiles() {
   });
 
   // Prune stored audio objects/files older than the retention window.
-  if (RETENTION_DAYS > 0 && storage) pruneOldRecordings();
+  if (RETENTION_DAYS > 0 && storage) await pruneOldRecordings();
+  await pruneOldCalls();
+}
+
+// Calls older than CALL_RETENTION_DAYS, and radio IDs older than 14 days.
+let pruningCalls = false;
+async function pruneOldCalls() {
+  if (pruningCalls) return;
+  pruningCalls = true;
+  try {
+    const gone = await retention.pruneOldCalls(db, { days: CALL_RETENTION_DAYS, storage, log: logger });
+    if (gone.calls || gone.incidents) {
+      logger.info(`Retention: removed ${gone.calls} calls and ${gone.incidents} incidents older than ${CALL_RETENTION_DAYS} days.`);
+    }
+    if (gone.kept) logger.warn(`Retention: kept ${gone.kept} old calls whose recording would not delete; the next run tries again.`);
+    if (gone.radios) logger.info(`Retention: removed ${gone.radios} radio IDs older than ${retention.RADIO_KEEP_DAYS} days.`);
+  } catch (err) {
+    logger.error(`Call retention run failed: ${err.message}`);
+  } finally {
+    pruningCalls = false;
+  }
 }
 
 // Removes every stored recording older than the retention window, a batch at a
@@ -3875,8 +3925,8 @@ async function pruneOldRecordings() {
 
 // Run cleanup a few minutes after every start, and then every day. (With only
 // the daily timer, an app restarted more often than that never cleaned up.)
-setTimeout(cleanupOldAudioFiles, 3 * 60 * 1000);
-setInterval(cleanupOldAudioFiles, 24 * 60 * 60 * 1000);
+setTimeout(cleanupOldData, 3 * 60 * 1000);
+setInterval(cleanupOldData, 24 * 60 * 60 * 1000);
 
 // Function to transcribe audio
 function transcribeAudio(filePath, callback) {
@@ -4415,8 +4465,7 @@ async function extractAndProcessAddress(id, transcriptionText, talkGroupID, syst
         logger.info(`Successfully geocoded address for ID ${id}: ${geocodeResult.formatted_address}`);
       } else {
         logger.info(`Failed to geocode address for ID ${id}: ${extractedAddress}`);
-        await updateDatabaseWithNullCoordinates(id);
-        saveHeardAddress(id, extractedAddress);
+        await updateDatabaseWithNullCoordinates(id, extractedAddress);
       }
     } else {
       logger.info(`No address found for ID ${id}. Skipping geocoding.`);
@@ -4434,10 +4483,11 @@ async function extractAndProcessAddress(id, transcriptionText, talkGroupID, syst
   logger.info(`Finished address extraction and processing for ID ${id}`);
 }
 
+// The address step's result also settles the call (unfinished), in the same write.
 async function updateDatabaseWithCoordinates(id, geocodeResult) {
   return new Promise((resolve, reject) => {
     db.run(
-      `UPDATE transcriptions SET lat = ?, lon = ?, address = ? WHERE id = ?`,
+      `UPDATE transcriptions SET lat = ?, lon = ?, address = ?, unfinished = NULL WHERE id = ?`,
       [geocodeResult.lat, geocodeResult.lng, geocodeResult.formatted_address, id],
       (err) => {
         if (err) {
@@ -4452,11 +4502,15 @@ async function updateDatabaseWithCoordinates(id, geocodeResult) {
   });
 }
 
-async function updateDatabaseWithNullCoordinates(id) {
+// heardAddress: what the AI heard when the lookup could not place it. The call
+// gets no pin, but what was heard is kept (heard_address).
+async function updateDatabaseWithNullCoordinates(id, heardAddress = null) {
   return new Promise((resolve, reject) => {
     db.run(
-      `UPDATE transcriptions SET address = NULL, lat = NULL, lon = NULL WHERE id = ?`,
-      [id],
+      heardAddress == null
+        ? `UPDATE transcriptions SET address = NULL, lat = NULL, lon = NULL, unfinished = NULL WHERE id = ?`
+        : `UPDATE transcriptions SET address = NULL, lat = NULL, lon = NULL, heard_address = ?, unfinished = NULL WHERE id = ?`,
+      heardAddress == null ? [id] : [heardAddress, id],
       (err) => {
         if (err) {
           logger.error('Error updating transcription to null coordinates:', err);

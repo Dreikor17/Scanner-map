@@ -19,10 +19,15 @@ function runMigrations(db) {
        ON transcriptions(timestamp)`,
     `CREATE INDEX IF NOT EXISTS idx_transcriptions_tg_ts
        ON transcriptions(talk_group_id, timestamp)`,
-    `CREATE INDEX IF NOT EXISTS idx_transcriptions_latlon
-       ON transcriptions(lat, lon)`,
-    `CREATE INDEX IF NOT EXISTS idx_transcriptions_category
-       ON transcriptions(category)`,
+    // Located calls only: the map, the purge and the incident code ask for the
+    // located calls of a time window, a small share of all calls.
+    `CREATE INDEX IF NOT EXISTS idx_transcriptions_located
+       ON transcriptions(timestamp) WHERE lat IS NOT NULL`,
+    // No query used these; each cost a little on every saved call. The
+    // coordinates one made SQLite walk every call without a location.
+    `DROP INDEX IF EXISTS idx_transcriptions_latlon`,
+    `DROP INDEX IF EXISTS idx_transcriptions_category`,
+    `DROP INDEX IF EXISTS idx_transcriptions_system`,
     `CREATE INDEX IF NOT EXISTS idx_audio_files_transcription
        ON audio_files(transcription_id)`,
     `CREATE INDEX IF NOT EXISTS idx_sessions_token
@@ -101,16 +106,13 @@ function runMigrations(db) {
           addColumnIfMissing(db, 'transcriptions', 'storage_key', 'TEXT', () => {
             addColumnIfMissing(db, 'transcriptions', 'storage_mode', 'TEXT', () => {
               addColumnIfMissing(db, 'transcriptions', 'system', 'TEXT', () => {
-                // Safe to index now that the column exists.
-                db.run(`CREATE INDEX IF NOT EXISTS idx_transcriptions_system ON transcriptions(system)`, () => {
-                  // page_tones: JSON of the pager tones cut from a call (src/tones/pageTones.js).
-                  addColumnIfMissing(db, 'transcriptions', 'page_tones', 'TEXT', () => {
-                    addIncidentLinks(db, () => {
-                      migrateTalkGroupsToComposite(db, () => {
-                        addCallProgress(db, () => {
-                          log.info('migrations complete (indexes + storage + multi-system + incidents ensured)');
-                          resolve();
-                        });
+                // page_tones: JSON of the pager tones cut from a call (src/tones/pageTones.js).
+                addColumnIfMissing(db, 'transcriptions', 'page_tones', 'TEXT', () => {
+                  addIncidentLinks(db, () => {
+                    migrateTalkGroupsToComposite(db, () => {
+                      addCallProgress(db, () => {
+                        log.info('migrations complete (indexes + storage + multi-system + incidents ensured)');
+                        resolve();
                       });
                     });
                   });
@@ -173,17 +175,19 @@ function addCallProgress(db, cb) {
 
 /**
  * A call's incident (incident_id) and why it was linked to it (link_reason),
- * with the indexes the grouping uses. The two partial indexes keep its
- * every-few-seconds queries instant however many calls are stored: one holds
- * only located calls not grouped yet, the other only grouped calls that lost
- * their location.
+ * with the indexes the grouping uses. All three are partial, so they hold only
+ * the few calls they are for and stay small however many calls are stored:
+ * calls in an incident, located calls not grouped yet, and grouped calls that
+ * lost their location. (The first used to hold every call: SQLite then used
+ * it to walk all calls without an incident.)
  */
 function addIncidentLinks(db, cb) {
   addColumnIfMissing(db, 'transcriptions', 'incident_id', 'INTEGER', () => {
     addColumnIfMissing(db, 'transcriptions', 'link_reason', 'TEXT', () => {
       const indexes = [
-        `CREATE INDEX IF NOT EXISTS idx_transcriptions_incident
-           ON transcriptions(incident_id)`,
+        `CREATE INDEX IF NOT EXISTS idx_transcriptions_in_incident
+           ON transcriptions(incident_id) WHERE incident_id IS NOT NULL`,
+        `DROP INDEX IF EXISTS idx_transcriptions_incident`,
         `CREATE INDEX IF NOT EXISTS idx_transcriptions_unlinked
            ON transcriptions(timestamp) WHERE incident_id IS NULL AND lat IS NOT NULL`,
         `CREATE INDEX IF NOT EXISTS idx_transcriptions_detached

@@ -16,6 +16,7 @@ const { applyBaseSecurity, apiLimiter } = require('./src/security/middleware');
 const { createStorage } = require('./src/storage');
 const { mountSetup } = require('./src/setup/routes');
 const { runMigrations, addColumnIfMissing } = require('./src/db/migrations');
+const { setUpConnection } = require('./src/db/pragmas');
 const incidents = require('./src/incidents');
 const { getPublicBaseUrl } = require('./src/utils/publicUrl');
 const geo = require('./src/geo/providers');
@@ -287,6 +288,8 @@ const db = new sqlite3.Database('./botdata.db', sqlite3.OPEN_READWRITE, (err) =>
     console.error('Error opening database', err.message);
   } else {
     console.log('Connected to the SQLite database.');
+    // The call processor has already put the file in WAL mode when it can (src/db/pragmas.js).
+    setUpConnection(db).then((mode) => console.log(`[Webserver] database journal mode: ${mode || 'unknown'}`));
   }
 });
 // The call processor writes to this database too: wait for its lock, don't fail.
@@ -944,15 +947,16 @@ app.get('/audio/:id', async (req, res) => {
   }
 });
 
-// Health endpoint (used by Docker/monitoring)
+// Health endpoint (used by Docker/monitoring). Asked every 30 s, so it reads
+// one index entry (the newest call's id), not a count of every call.
 app.get('/api/health', (req, res) => {
-  db.get('SELECT COUNT(*) AS n FROM transcriptions', (err, row) => {
+  db.get('SELECT MAX(id) AS id FROM transcriptions', (err, row) => {
     res.json({
       status: err ? 'degraded' : 'ok',
       setupComplete: true,
       storage: storage ? storage.type : 'db',
       auth: authEnabled,
-      calls: row ? row.n : null,
+      lastCallId: row ? row.id : null,
       uptimeSec: Math.round(process.uptime()),
       time: new Date().toISOString(),
     });
@@ -1232,12 +1236,14 @@ app.get('/api/calls', (req, res) => {
 
       // Unit traffic linked to those incidents (src/incidents.js). These calls
       // have no location of their own: the map lists them in the incident's popup.
+      // CROSS JOIN keeps SQLite starting from the few links: left to itself it
+      // could start from the calls and walk every call without a location.
       db.all(
         `
         SELECT t.*, ${tgResolved('alpha_tag')} AS talk_group_name, ${tgResolved('tag')} AS talk_group_tag,
                f.incident_id AS followup_incident, f.reason AS followup_reason
         FROM incident_followups f
-        JOIN transcriptions t ON t.id = f.transcription_id
+        CROSS JOIN transcriptions t ON t.id = f.transcription_id
         WHERE t.lat IS NULL AND t.incident_id IS NULL
           AND f.incident_id IN (
             SELECT incident_id FROM transcriptions

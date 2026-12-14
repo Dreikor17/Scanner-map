@@ -23,7 +23,7 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 
 const NON_SECRET_KEYS = [
   'SETUP_COMPLETE', 'BOT_PORT', 'WEBSERVER_PORT', 'PUBLIC_DOMAIN', 'TIMEZONE',
   'ENABLE_AUTH', 'STORAGE_MODE', 'LOCAL_AUDIO_DIR', 'S3_ENDPOINT', 'S3_REGION', 'S3_BUCKET_NAME',
-  'S3_FORCE_PATH_STYLE', 'S3_PUBLIC_BASE_URL', 'AUDIO_RETENTION_DAYS', 'GEOCODING_PROVIDER', 'GEOCODING_PAID_DAILY_LIMIT', 'NOMINATIM_URL',
+  'S3_FORCE_PATH_STYLE', 'S3_PUBLIC_BASE_URL', 'AUDIO_RETENTION_DAYS', 'CALL_RETENTION_DAYS', 'GEOCODING_PROVIDER', 'GEOCODING_PAID_DAILY_LIMIT', 'NOMINATIM_URL',
   'OVERPASS_URL', 'GEOCODING_SEARCH_RADIUS_KM', 'GEOCODING_CITY',
   'GEOCODING_STATE', 'GEOCODING_COUNTRY', 'GEOCODING_TARGET_COUNTIES', 'TARGET_CITIES_LIST', 'GEOCODING_AREA_TOWNS',
   'MAP_CENTER_LAT', 'MAP_CENTER_LON', 'MAP_DEFAULT_ZOOM',
@@ -400,12 +400,23 @@ function mountSetup(app, deps = {}) {
   app.get('/api/setup/log-tail', (req, res) =>
     res.json(maintenance.tailLog(req.query.name || 'combined.log', parseInt(req.query.lines, 10) || 200)));
 
-  // Download a backup of the SQLite database.
+  // Download a backup of the SQLite database. SQLite writes a consistent copy
+  // (VACUUM INTO) while calls keep arriving: a plain copy of the file could
+  // catch a save halfway, and in WAL mode it would miss the newest calls.
   app.get('/api/setup/backup-db', (req, res) => {
     const dbPath = path.join(process.cwd(), 'botdata.db');
     if (!fs.existsSync(dbPath)) return res.status(404).json({ ok: false, error: 'Database not found' });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    res.download(dbPath, `botdata-backup-${stamp}.db`);
+    const db = getDb();
+    if (!db) return res.download(dbPath, `botdata-backup-${stamp}.db`); // setup wizard: nothing else writes
+    const copy = path.join(os.tmpdir(), `scanner-map-backup-${process.pid}-${Date.now()}.db`);
+    db.run('VACUUM INTO ?', [copy], (err) => {
+      if (err) {
+        fs.unlink(copy, () => {});
+        return res.status(500).json({ ok: false, error: `Backup failed: ${err.message}` });
+      }
+      return res.download(copy, `botdata-backup-${stamp}.db`, () => fs.unlink(copy, () => {}));
+    });
   });
 
   // --- Software updates ---

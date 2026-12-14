@@ -182,7 +182,14 @@ async function tidy(db) {
     (hint) => `SELECT DISTINCT incident_id AS id FROM transcriptions ${hint} WHERE incident_id IS NOT NULL AND lat IS NULL`,
   );
   if (!left.length) return 0;
-  await run(db, `UPDATE transcriptions SET incident_id = NULL, link_reason = NULL WHERE incident_id IS NOT NULL AND lat IS NULL`);
+  // By incident: SQLite finds those calls through the incident index at once.
+  const ids = left.map((row) => row.id);
+  await run(
+    db,
+    `UPDATE transcriptions SET incident_id = NULL, link_reason = NULL
+      WHERE incident_id IN (${ids.map(() => '?').join(',')}) AND lat IS NULL`,
+    ids,
+  );
   for (const row of left) await refresh(db, row.id);
   return left.length;
 }
@@ -468,17 +475,20 @@ function radiosOf({ source, talkerAlias, srcList } = {}) {
   return radios;
 }
 
-/** Save a call's radios. Never throws: a call is worth more than its radio IDs. */
+/**
+ * Save a call's radios, all in one statement (one write, not one per radio).
+ * Never throws: a call is worth more than its radio IDs.
+ */
 async function saveRadios(db, callId, upload) {
   try {
     const radios = radiosOf(upload);
-    for (let i = 0; i < radios.length; i += 1) {
-      await run(
-        db,
-        `INSERT OR REPLACE INTO call_radios (transcription_id, seq, radio_id, alias) VALUES (?, ?, ?, ?)`,
-        [callId, i, radios[i].id, radios[i].alias],
-      );
-    }
+    if (!radios.length) return 0;
+    await run(
+      db,
+      `INSERT OR REPLACE INTO call_radios (transcription_id, seq, radio_id, alias)
+       VALUES ${radios.map(() => '(?, ?, ?, ?)').join(', ')}`,
+      radios.flatMap((radio, i) => [callId, i, radio.id, radio.alias]),
+    );
     return radios.length;
   } catch (_) {
     return 0;

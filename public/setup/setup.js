@@ -534,6 +534,7 @@
           }), (r) => `Connected (${r.bucket || r.location || 'ok'})`));
         }
         c.appendChild(textField('AUDIO_RETENTION_DAYS', 'Retention (days)', '0 = keep forever. Older audio is auto-deleted from disk and cloud.', { number: true, default: '30' }));
+        c.appendChild(textField('CALL_RETENTION_DAYS', 'Keep calls (days)', '0 = keep forever. Older calls (their text, map pins and incidents) are deleted for good, once a day.', { number: true, default: '0' }));
       },
     },
 
