@@ -59,6 +59,11 @@ class LocalStorage {
     return fsp.readFile(this._resolve(key));
   }
 
+  /** The object's file on disk (the map server sends it as a file). */
+  filePath(key) {
+    return this._resolve(key);
+  }
+
   /** Returns a readable stream for the object (used to pipe to HTTP responses). */
   createReadStream(key) {
     return fs.createReadStream(this._resolve(key));

@@ -900,6 +900,17 @@ async function serveAudioFromDb(res, transcriptionId) {
     }
 }
 
+// Recording types by file ending; anything else is sent as mp3, as before.
+const AUDIO_TYPES = {
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.mp4': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+};
+const audioTypeOf = (file) => AUDIO_TYPES[path.extname(String(file || '')).toLowerCase()] || 'audio/mpeg';
+
 // Audio playback. Streams from the configured storage backend, with a
 // short-lived redirect for public-bucket/CDN URLs, and a SQLite-blob fallback.
 app.get('/audio/:id', async (req, res) => {
@@ -908,7 +919,7 @@ app.get('/audio/:id', async (req, res) => {
   try {
     const transcriptionRow = await new Promise((resolve, reject) => {
       db.get(
-        'SELECT audio_file_path, storage_key, storage_mode FROM transcriptions WHERE id = ?',
+        'SELECT audio_file_path, storage_key, storage_mode, unfinished FROM transcriptions WHERE id = ?',
         [transcriptionId],
         (err, row) => (err ? reject(err) : resolve(row))
       );
@@ -917,12 +928,41 @@ app.get('/audio/:id', async (req, res) => {
     const key = transcriptionRow && (transcriptionRow.storage_key || transcriptionRow.audio_file_path);
 
     if (key && storage) {
-      const extension = path.extname(key).toLowerCase();
-      const contentType = extension === '.m4a' ? 'audio/mp4' : 'audio/mpeg';
+      const contentType = audioTypeOf(key);
 
       // If the backend exposes a public/CDN URL, redirect there.
       const publicUrl = storage.publicUrl ? storage.publicUrl(key) : null;
       if (publicUrl) return res.redirect(302, publicUrl);
+
+      if (storage.type === 'local' && storage.filePath) {
+        // Sent as a file: the browser can ask for part of it (Range), which
+        // is how a phone skips to a point in a call. A finished call's
+        // recording never changes (ids are never reused), so the browser
+        // keeps it a week; one still being worked on is checked every time.
+        let file = null;
+        try {
+          file = storage.filePath(key);
+        } catch (pathErr) {
+          console.warn(`[Audio] bad storage key ${key}: ${pathErr.message}. Falling back to DB.`);
+        }
+        if (file) {
+          const finished = transcriptionRow.unfinished == null;
+          return res.sendFile(file, {
+            dotfiles: 'allow',
+            cacheControl: false,
+            headers: {
+              'Content-Type': contentType,
+              'Cache-Control': finished ? 'private, max-age=604800, immutable' : 'private, no-cache',
+            },
+          }, (sendErr) => {
+            if (!sendErr || res.headersSent) return; // sent, or the browser left mid-file
+            if (sendErr.status === 404 || sendErr.code === 'ENOENT') return serveAudioFromDb(res, transcriptionId);
+            // A bad request (a part past the end, 416) is the browser's; only server trouble is logged.
+            if (!(sendErr.status < 500)) console.warn(`[Audio] could not send ${key}: ${sendErr.message}`);
+            res.status(sendErr.status || 500).end();
+          });
+        }
+      }
 
       try {
         res.setHeader('Content-Type', contentType);
