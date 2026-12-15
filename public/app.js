@@ -4628,90 +4628,166 @@ function loadSummary() {
       return response.json();
     })
     .then(data => {
-      const ticker = document.querySelector('.ticker');
-      if (!ticker) {
-          console.error('Ticker element not found.');
-          return;
-      }
-      const tickerWrap = document.querySelector('.ticker-wrap');
-       if (!tickerWrap) {
-          console.error('Ticker wrap element not found.');
-          return;
-      }
-
-      // --- NEW TICKER CONTENT HANDLING ---
-      // Create content with main summary and highlights
-      let baseContent = `${escapeText(data.summary)} | `;
-
-      // Add highlights if available. Each opens its call (see setupSearch),
-      // and the search box also matches their words.
+      // The summary, then one line per highlight. Each highlight opens its
+      // call (see setupSearch), and the search box also matches their words.
       summaryHighlights = Array.isArray(data.highlights) ? data.highlights : [];
       if (currentSearchTerm.length >= 2) refreshPinVisibility();
+      const updated = new Date(data.updated);
+      const lines = [
+        `${escapeText(data.summary)}${isNaN(updated) ? '' : ` <span class="summary-updated">(updated ${escapeText(updated.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))})</span>`}`,
+      ];
       summaryHighlights.forEach(highlight => {
         const id = Number(highlight.id);
         const open = Number.isInteger(id) && id > 0 ? ` class="summary-call" data-call-id="${id}" title="Open this call"` : '';
-        // IMPORTANT: Use the class "summary-highlight" here
-        baseContent += `<span${open}><span class="summary-highlight">${escapeText(highlight.talk_group)}</span>: ${escapeText(highlight.description)} (${escapeText(highlight.time)})</span> | `;
+        lines.push(`<span${open}><span class="summary-highlight">${escapeText(highlight.talk_group)}</span>: ${escapeText(highlight.description)} (${escapeText(highlight.time)})</span>`);
       });
-
-      // Add update time
-      baseContent += `Updated: ${new Date(data.updated).toLocaleTimeString()} | `;
-
-      // Create the main ticker item
-      const tickerItem = document.createElement('div');
-      tickerItem.className = 'ticker-item';
-      tickerItem.innerHTML = baseContent;
-
-      // Create a duplicate ticker item for seamless looping (CSS will handle positioning)
-      const tickerItemDuplicate = document.createElement('div');
-      tickerItemDuplicate.className = 'ticker-item';
-      tickerItemDuplicate.innerHTML = baseContent;
-      tickerItemDuplicate.setAttribute('aria-hidden', 'true'); // Hide duplicate from screen readers
-
-       // Clear previous ticker content
-      ticker.innerHTML = '';
-
-      // Append the items
-      ticker.appendChild(tickerItem);
-      ticker.appendChild(tickerItemDuplicate);
-
-      // Reset animation (force restart if content changes)
-      // This ensures the animation restarts correctly if the content width changes significantly
-      ticker.style.animation = 'none';
-      void ticker.offsetWidth; // Trigger reflow to apply the 'none' state
-      ticker.style.animation = ''; // Re-apply animation from CSS defined rules
-
-      // OPTIONAL: Dynamically adjust speed based on content width
-      // Uncomment the following lines if you want speed to adjust
-      /*
-      const contentWidth = tickerItem.offsetWidth; // Get width of one copy
-      if (contentWidth > 0 && tickerWrap.offsetWidth > 0) {
-          const pixelsPerSecond = 75; // Adjust this value to control speed (higher = faster)
-          const duration = contentWidth / pixelsPerSecond;
-          // Use the animation name defined in CSS ('ticker-scroll')
-          ticker.style.animation = `ticker-scroll ${Math.max(20, duration)}s linear infinite`; // Ensure a minimum duration
-          console.log(`Ticker animation duration set to: ${ticker.style.animationDuration}`);
-      } else {
-           // Fallback if widths aren't available yet - use CSS default
-           console.log('Could not calculate dynamic ticker duration, using CSS default.');
-      }
-      */
-
-      console.log(`Ticker content updated.`);
-      // --- END NEW TICKER CONTENT HANDLING ---
-
+      summaryTicker.show(lines);
     })
     .catch(error => {
       console.error('Error loading or processing summary:', error);
-      const ticker = document.querySelector('.ticker');
-      if (ticker) {
-        // Display error message within the ticker for visibility
-        ticker.innerHTML = '<div class="ticker-item" style="color: #ff3333;">Error loading summary information</div>';
-        // Stop any running animation
-        ticker.style.animation = 'none';
-      }
+      // Keep what is on show (it says when it was made); only an empty bar
+      // says the summary could not be loaded.
+      summaryTicker.showError('Error loading summary information');
     });
 }
+
+// The summary bar shows one line at a time: the summary, then each highlight.
+// A line that fits stays still long enough to read. A longer one waits, slides
+// slowly to its end (always at the same reading speed, however long it is),
+// waits again, and then the next line fades in. The mouse over the bar holds
+// it. A new summary starts when the line on show is done; the same summary
+// fetched again changes nothing.
+const summaryTicker = (() => {
+    const SLIDE_CHARS_PER_SECOND = 8;   // how fast a long line slides (the old crawl: ~30)
+    const READ_CHARS_PER_SECOND = 14;   // how long a line that fits stays
+    const MIN_SHOW_MS = 5000;
+    const WAIT_START_MS = 2000;         // before a long line starts to slide
+    const WAIT_END_MS = 2500;           // once its end is in view
+    const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const FADE_MS = reduceMotion ? 0 : 400;
+
+    let lines = [];
+    let next = null;      // a new summary, shown once the current line is done
+    let key = '';         // what `lines` (or `next`) holds, to skip unchanged refreshes
+    let index = 0;
+    let plan = null;      // { distance, wait, slide, end }
+    let elapsed = 0;
+    let lastFrame = 0;
+    let paused = false;
+    let running = false;
+    let drawn = { x: null, opacity: null };
+
+    const ticker = () => document.querySelector('.ticker');
+    const wrap = () => document.querySelector('.ticker-wrap');
+
+    function measure() {
+        const item = ticker() && ticker().firstElementChild;
+        const box = wrap();
+        if (!item || !box) return { distance: 0, wait: MIN_SHOW_MS, slide: 0, end: 0 };
+        const width = item.offsetWidth;
+        const chars = Math.max(1, item.textContent.length);
+        const distance = Math.max(0, width - box.clientWidth);
+        if (distance < 2) {
+            return { distance: 0, wait: Math.max(MIN_SHOW_MS, (chars / READ_CHARS_PER_SECOND) * 1000), slide: 0, end: 0 };
+        }
+        const charWidth = width / chars;
+        return { distance, wait: WAIT_START_MS, slide: (distance / (charWidth * SLIDE_CHARS_PER_SECOND)) * 1000, end: WAIT_END_MS };
+    }
+
+    function draw(x, opacity) {
+        const el = ticker();
+        if (!el) return;
+        if (x !== drawn.x) { el.style.transform = x ? `translateX(${-x}px)` : ''; drawn.x = x; }
+        if (opacity !== drawn.opacity) { el.style.opacity = opacity === 1 ? '' : String(opacity); drawn.opacity = opacity; }
+    }
+
+    function putLine(html, isError = false) {
+        const el = ticker();
+        if (!el) return;
+        const item = document.createElement('div');
+        item.className = 'ticker-item';
+        if (isError) item.style.color = '#ff3333';
+        item.innerHTML = html;
+        el.replaceChildren(item);
+        drawn = { x: null, opacity: null };
+        elapsed = 0;
+        plan = measure();
+    }
+
+    // Nothing moves when one line fits: no need to keep drawing.
+    const still = () => lines.length <= 1 && !next && plan && plan.distance === 0;
+
+    function frame(now) {
+        if (!running) return;
+        const step = lastFrame ? Math.min(now - lastFrame, 100) : 0; // a hidden tab does not jump ahead
+        lastFrame = now;
+        if (!paused) elapsed += step;
+        const { distance, wait, slide, end } = plan;
+        const shown = wait + slide + end;
+        if (elapsed >= shown + FADE_MS && !still()) {
+            if (next) { lines = next; next = null; index = 0; } else { index = (index + 1) % lines.length; }
+            putLine(lines[index]);
+            draw(0, FADE_MS ? 0 : 1);
+        } else {
+            const x = elapsed <= wait ? 0 : Math.round(distance * Math.min(1, (elapsed - wait) / (slide || 1)));
+            let opacity = 1;
+            if (FADE_MS && elapsed < FADE_MS) opacity = Math.round((elapsed / FADE_MS) * 100) / 100;
+            if (FADE_MS && elapsed > shown && !still()) opacity = Math.max(0, Math.round((1 - (elapsed - shown) / FADE_MS) * 100) / 100);
+            draw(x, opacity);
+        }
+        if (still() && elapsed > FADE_MS) { running = false; return; }
+        requestAnimationFrame(frame);
+    }
+
+    function start() {
+        if (running) return;
+        running = true;
+        lastFrame = 0;
+        requestAnimationFrame(frame);
+    }
+
+    function show(newLines) {
+        const newKey = newLines.join('\n');
+        if (newKey === key) return;
+        key = newKey;
+        if (!lines.length) {
+            lines = newLines;
+            index = 0;
+            putLine(lines[0]);
+            draw(0, FADE_MS ? 0 : 1);
+        } else {
+            next = newLines;
+        }
+        start();
+    }
+
+    function showError(text) {
+        if (lines.length) return;
+        putLine(escapeText(text), true);
+        draw(0, 1);
+    }
+
+    // The mouse over the bar holds it (a tap on a phone opens a call instead).
+    const listen = () => {
+        const box = wrap();
+        if (!box) return;
+        box.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') paused = true; });
+        box.addEventListener('pointerleave', () => { paused = false; });
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', listen);
+    else listen();
+    // A new width (turned phone, resized window) or the font arriving changes
+    // how far a long line has to slide.
+    const remeasure = () => {
+        if (!lines.length || !ticker() || !ticker().firstElementChild) return;
+        plan = measure();
+        start();
+    };
+    window.addEventListener('resize', remeasure);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(remeasure).catch(() => {});
+
+    return { show, showError };
+})();
 // Load summary immediately
 loadSummary();
 
