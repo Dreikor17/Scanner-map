@@ -4919,8 +4919,10 @@ Include no other text besides this JSON.`;
     }
   } catch (error) {
     logger.error(`Error generating summary with AI provider: ${error.message}`);
-    
-    // Create a basic fallback summary
+
+    // Create a basic fallback summary. The summary is public: it says only
+    // "connection error"; the error itself (which can name the AI server's
+    // address) stays in the log above.
     const timeframe = `${LOOKBACK_HOURS} ${LOOKBACK_HOURS === 1 ? 'hour' : 'hours'}`;
     
     // If we have transcriptions, create a simple highlight of the most recent ones
@@ -4950,13 +4952,13 @@ Include no other text besides this JSON.`;
       }
       
       return { 
-        summary: `There were ${transcriptions.length} transmissions in the past ${timeframe}. AI summary unavailable: ${error.message}`, 
+        summary: `There were ${transcriptions.length} transmissions in the past ${timeframe}. AI summary unavailable: connection error.`,
         highlights: fallbackHighlights 
       };
     }
     
     return { 
-      summary: `Failed to generate summary for the past ${timeframe}: ${error.message}`, 
+      summary: `Failed to generate summary for the past ${timeframe}: connection error.`,
       highlights: [] 
     };
   }
@@ -5044,7 +5046,8 @@ async function updateSummary() {
     } catch (summaryError) {
       logger.error(`Error in summary generation: ${summaryError.message}`);
       summary = {
-        summary: `Error generating summary: ${summaryError.message}. Please try again later.`,
+        // Public text: the error itself stays in the log.
+        summary: 'Error generating summary: connection error. Please try again later.',
         highlights: []
       };
     }
